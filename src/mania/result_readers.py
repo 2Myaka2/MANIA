@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from pydantic import Field, model_validator
 
@@ -17,9 +17,22 @@ from mania.preprocessing.specialized_contact_window_tables_io import (
     read_protein_lipid_window_csv,
 )
 from mania.preprocessing.trajectory_rmsd import SourceAtomKey
-from mania.run_config import RunPreflightError
-from mania.run_plan import RunPlan
-from mania.run_summary import ExploratoryRunSummary, RunSummary, overall_status
+from mania.run_config import RunPreflightError, System
+from mania.run_plan import PathIdentity, RunPlan
+from mania.run_summary import (
+    ExploratoryRunSummary,
+    FrameOnlyRunSummary,
+    RunSummary,
+    VerifiedRunSummary,
+    overall_status,
+)
+
+if TYPE_CHECKING:
+    from mania.method_status import MethodStatus
+    from mania.preprocessing.frame_evidence import FrameEvidence, VerifiedFrameEvidence
+    from mania.run_config import RunConfig
+    from mania.run_provenance import EffectiveFrameSampling, RunProvenance
+    from mania.runtime_metadata import RuntimeMetadata
 
 
 class ArtifactValidationError(ValueError):
@@ -55,17 +68,27 @@ def read_run_summary(root: str | Path) -> RunSummary | ExploratoryRunSummary:
     payload = read_strict_json(path)
     if not isinstance(payload, dict):
         raise ArtifactValidationError("Summary requires a JSON object")
-    model: Any = (
-        ExploratoryRunSummary
-        if payload.get("schema_version") == "mania.run_summary.v2"
-        else RunSummary
-    )
+    models: dict[str, type[RunSummary | ExploratoryRunSummary]] = {
+        "mania.run_summary.v1": RunSummary,
+        "mania.run_summary.v2": ExploratoryRunSummary,
+        "mania.run_summary.v3": FrameOnlyRunSummary,
+        "mania.run_summary.v4": VerifiedRunSummary,
+    }
+    schema = payload.get("schema_version")
+    if not isinstance(schema, str) or schema not in models:
+        raise ArtifactValidationError("Unsupported run summary schema_version")
+    model = models[schema]
     summary = model.model_validate_json(path.read_bytes())
-    if summary.model_dump(mode="json") != _sasa_status_defaults(payload):
+    expected = (
+        payload
+        if issubclass(model, FrameOnlyRunSummary)
+        else _sasa_status_defaults(payload)
+    )
+    if summary.model_dump(mode="json") != expected:
         raise ArtifactValidationError("Summary requires complete exact fields")
     if summary.status != overall_status(summary.methods):
         raise ArtifactValidationError("Summary status contradicts method states")
-    return cast(RunSummary | ExploratoryRunSummary, summary)
+    return summary
 
 
 def validate_run_artifacts(root: str | Path) -> ValidatedRun:
@@ -99,7 +122,12 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
         plan_path = require_input_file(base / "run_plan.json")
         payload = read_strict_json(plan_path)
         plan = RunPlan.model_validate_json(plan_path.read_bytes())
-        if plan.model_dump(mode="json") != _sasa_status_defaults(payload):
+        expected = (
+            payload
+            if plan.schema_version in {"mania.run_plan.v2", "mania.run_plan.v3"}
+            else _sasa_status_defaults(payload)
+        )
+        if plan.model_dump(mode="json") != expected:
             raise ArtifactValidationError("Plan requires complete exact fields")
         config = read_bound_run_config(base / "effective_config.yaml")
         provenance = read_run_provenance(
@@ -128,6 +156,29 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
             raise ArtifactValidationError(
                 "Plan/config/summary identity or extension bindings differ"
             )
+        frame_run = config.schema_version == "mania.run_config.v2"
+        if (
+            config.has_verified_segments != isinstance(summary, VerifiedRunSummary)
+            or frame_run != isinstance(summary, FrameOnlyRunSummary)
+            or (
+                runtime.schema_version
+                != (
+                    "mania.runtime_metadata.v0.3"
+                    if config.has_verified_segments
+                    else "mania.runtime_metadata.v0.2"
+                    if frame_run
+                    else "mania.runtime_metadata.v0.1"
+                )
+            )
+        ):
+            raise ArtifactValidationError(
+                "Config/summary/runtime metadata schema differs"
+            )
+        if (
+            frame_run
+            and inventory.checksum_mode != config.reproducibility.checksum_mode
+        ):
+            raise ArtifactValidationError("Executed inventory checksum policy differs")
         if provenance.to_dict()["resolved_configuration"] != config.model_dump(
             mode="json", exclude_unset=True
         ):
@@ -241,8 +292,14 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                 and hashlib.sha256(path.read_bytes()).hexdigest() != reference.sha256
             ):
                 raise ArtifactValidationError("Summary source/artifact SHA256 mismatch")
+        frame_records = {}
+        if isinstance(summary, FrameOnlyRunSummary):
+            frame_records = _validate_frame_records(
+                base, config, plan, summary, provenance, runtime
+            )
         for position in plan.path_identity_map:
             directory = base / position.directory / "preprocessing"
+            frame_record = frame_records.get(position.input_identity)
             methods = [
                 s
                 for s in summary.methods
@@ -303,6 +360,10 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                     measurement = read_rmsd_measurement(directory)
                     if measurement.identity != position.input_identity:
                         raise ArtifactValidationError("RMSD source identity differs")
+                    root = _source_root(configured_system, provenance)
+                    if frame_record is not None:
+                        _validate_frame_measurement(measurement, frame_record, "rmsd")
+                        _validate_frame_rmsd_sources(measurement, frame_record, root)
                     options = cast(Any, method.effective_parameters)
                     if (
                         getattr(getattr(options, "reference", None), "kind", None)
@@ -334,15 +395,14 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                                 raise ArtifactValidationError(
                                     "Retained external atom authority bytes differ"
                                 )
-                        root = (
-                            system.input_binding_path.parent
-                            if system.input_binding_path
-                            else Path(provenance.command[3]).parent
-                        )
                         from mania.input_binding import verify_authority
 
                         for authority in measurement.authority:
-                            verify_authority(root, authority, measurement.identity)
+                            if frame_record is None or authority.role not in (
+                                "topology",
+                                "trajectory",
+                            ):
+                                verify_authority(root, authority, measurement.identity)
                 elif method.method_id in ("rmsf", "sasa"):
                     _validate_atomic_measurement(
                         directory,
@@ -352,6 +412,7 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                         plan,
                         summary,
                         provenance,
+                        frame_record=frame_record,
                     )
                 elif method.method_id == "physical_windows":
                     from mania.preprocessing.physical_time_execution_io import (
@@ -465,7 +526,9 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                     raise ArtifactValidationError(
                         "QC output differs from actual bound sources"
                     )
-            _validate_retained_analysis(base, position, methods)
+            _validate_retained_analysis(
+                base, position, methods, frame_record=frame_record
+            )
             declared = {
                 a.role
                 for a in summary.artifact_references
@@ -533,6 +596,7 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
             _validate_exploratory_bindings(
                 base, config, plan, summary, provenance, inventory
             )
+            from mania.run_provenance import uses_time_aware_provenance
             from mania.scientific_qualification import build_qualification
 
             qualification = build_qualification(
@@ -547,7 +611,28 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                 raise ArtifactValidationError(
                     "Exploratory summary/provenance/source qualification differs"
                 )
-            if provenance.schema_version != "mania.run_provenance.v0.2":
+            expected_schema = (
+                "mania.run_provenance.v0.3"
+                if frame_run
+                else "mania.run_provenance.v0.2"
+            )
+            if uses_time_aware_provenance(config):
+                planned_schema = next(
+                    (
+                        a.schema_version
+                        for a in plan.expected_artifacts
+                        if a.role == "run_provenance"
+                        and a.path == summary.provenance_path
+                    ),
+                    None,
+                )
+                # The executed plan identifies historical mixed-run passports.
+                if planned_schema != "mania.run_provenance.v0.3" or any(
+                    s.namd_input is not None and not s.frame_only
+                    for s in config.systems
+                ):
+                    expected_schema = "mania.run_provenance.v0.4"
+            if provenance.schema_version != expected_schema:
                 raise ArtifactValidationError("Exploratory provenance version differs")
         elif provenance.schema_version != "mania.run_provenance.v0.1":
             raise ArtifactValidationError("Strict mode provenance version differs")
@@ -556,6 +641,914 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
         raise
     except (OSError, ValueError, TypeError) as exc:
         raise ArtifactValidationError(f"Artifact validation failed: {exc}") from exc
+
+
+def _condition_label(position: PathIdentity) -> str:
+    return (
+        position.input_identity.condition
+        or position.system_token + "_" + position.trajectory_token
+    )
+
+
+def _source_root(system: System, provenance: RunProvenance) -> Path:
+    if system.input_binding_path is not None:
+        return system.input_binding_path.parent
+    if len(provenance.command) != 4 or provenance.command[:3] != (
+        "mania",
+        "run",
+        "--config",
+    ):
+        raise ArtifactValidationError("Controller provenance command differs")
+    config_path = provenance.command[3]
+    return (
+        Path(config_path).parent
+        if config_path != "Python-RunConfig"
+        else system.topology.parent
+    )
+
+
+_FRAME_METHODS = frozenset(
+    {
+        "contacts",
+        "rg",
+        "rmsd",
+        "rmsf",
+        "sasa",
+        "static_rin",
+        "communities",
+        "temporal_rin",
+        "typed_interactions",
+        "fingerprints",
+        "pca",
+        "clustering",
+        "region_enrichment",
+    }
+)
+
+
+def _native_source_observations(
+    system: System,
+    condition: str,
+    excluded_paths: tuple[Path, ...],
+    *,
+    prefix_count: int | None,
+    atomic_times: bool,
+) -> tuple[int, tuple[str, ...] | None, tuple[tuple[int, float | None], ...]]:
+    """Reopen the original clock and select only the claimed execution prefix."""
+    from mania.input_binding import PhysicalRequest
+    from mania.output_paths import require_input_files
+    from mania.preprocessing.frame_evidence import resolve_frame_indexes
+    from mania.preprocessing.physical_time_execution import (
+        collect_runtime_physical_time_source_frames,
+    )
+    from mania.preprocessing.physical_time_sampling import (
+        PhysicalTimeSourceFrame,
+        resolve_physical_time_sampling,
+    )
+    from mania.preprocessing.run_execution import load_runtime
+
+    try:
+        inputs = (system.topology, *system.trajectories)
+        if system.namd_authority is not None:
+            controls = (
+                system.namd_authority.elements_path,
+                system.namd_authority.time_path,
+            )
+            if any(path in system.trajectories for path in controls):
+                raise ValueError(
+                    "Native time or element control aliases the trajectory"
+                )
+            inputs += controls
+        if set(inputs).intersection(excluded_paths):
+            raise ValueError("Source overlaps owned results")
+        require_input_files((*inputs, *excluded_paths))
+        loaded = load_runtime(system, lambda: None, execution_condition=condition)
+    except (OSError, ValueError) as exc:
+        raise ArtifactValidationError(
+            f"Native sampling source binding differs: {exc}"
+        ) from exc
+    assert loaded.runtime is not None
+    runtime = cast(Any, loaded.runtime.runtime_object)
+    try:
+        count = len(runtime.trajectory)
+        exact = runtime.exact_times_ps
+        selected: tuple[tuple[int, float | None], ...]
+        if system.physical_time is not None:
+            source = (
+                tuple(PhysicalTimeSourceFrame(i, float(t)) for i, t in enumerate(exact))
+                if exact is not None
+                else collect_runtime_physical_time_source_frames(loaded)
+            )
+            sampling = resolve_physical_time_sampling(
+                source,
+                temporal=PhysicalRequest.model_validate(
+                    system.physical_time.model_dump()
+                ),
+            )
+            if sampling.status == "failed":
+                raise ArtifactValidationError(
+                    "Native physical request cannot resolve on the bound source"
+                )
+            selected = tuple(
+                (s.source_frame_index, s.actual_time_ps)
+                for s in sampling.selected_samples[:prefix_count]
+            )
+        else:
+            indexes = (
+                system.frames.indexes or resolve_frame_indexes(system.frames, count)
+            )[:prefix_count]
+            if any(index >= count for index in indexes):
+                raise ArtifactValidationError(
+                    "Native observed index falls outside the bound source"
+                )
+
+            def observed_time(index: int) -> float | None:
+                if exact is not None:
+                    return float(exact[index])
+                timestep = runtime.trajectory[index]
+                # Atomic frame selectors retain only times supplied in timestep.data.
+                value = (
+                    timestep.data.get("time")
+                    if atomic_times
+                    else getattr(timestep, "time", None)
+                )
+                return float(value) if value is not None else None
+
+            selected = tuple((i, observed_time(i)) for i in indexes)
+        return count, exact, selected
+    finally:
+        runtime.trajectory.runtime.trajectory.close()
+
+
+def _validate_native_sampling(
+    directory: Path,
+    system: System,
+    condition: str,
+    effective: EffectiveFrameSampling | None,
+    methods: tuple[MethodStatus, ...],
+    excluded_paths: tuple[Path, ...],
+) -> None:
+    """Bind v0.4 effective sampling to the source selector and actual method outputs."""
+    from mania.preprocessing.trajectory_protein_contact_export import (
+        PROTEIN_CONTACT_EDGE_COLUMNS,
+        PROTEIN_CONTACT_PERFRAME_COLUMNS,
+    )
+    from mania.preprocessing.trajectory_rg_export import _CSV_HEADER
+    from mania.run_provenance import observed_sampling
+
+    completed = {m.method_id for m in methods if m.status == "completed"}
+    full_population = bool(completed & {"contacts", "rg", "rmsd", "rmsf", "sasa"})
+    contact_table = directory / "protein_contacts_perframe.csv"
+    contacts = (
+        _read_frame_csv(contact_table, PROTEIN_CONTACT_PERFRAME_COLUMNS)
+        if contact_table.is_file()
+        else ()
+    )
+    edge_table = directory / "protein_contact_edges.csv"
+    edges = (
+        _read_frame_csv(edge_table, PROTEIN_CONTACT_EDGE_COLUMNS)
+        if edge_table.is_file()
+        else ()
+    )
+    if effective is None:
+        if full_population or contacts or edges:
+            raise ArtifactValidationError("Native execution lacks observed sampling")
+        return
+    count, exact, observed = _native_source_observations(
+        system,
+        condition,
+        excluded_paths,
+        prefix_count=None if full_population else effective.sampled_frame_count,
+        atomic_times=bool(completed & {"rmsf", "sasa"})
+        and not completed & {"contacts", "rg", "rmsd"},
+    )
+    if effective != observed_sampling(count, observed, exact_times_ps=exact):
+        raise ArtifactValidationError(
+            "Native observed sampling differs from bound source/selection"
+        )
+    times = dict(observed)
+    if any(
+        row["condition"] != condition
+        or int(row["frame_index"]) not in times
+        or (float(row["time_ps"]) if row["time_ps"] else None)
+        != times[int(row["frame_index"])]
+        for row in contacts
+    ):
+        raise ArtifactValidationError(
+            "Native contact observations differ from observed source frames"
+        )
+    if any(
+        row["condition"] != condition
+        or int(row["sampled_frame_count"]) != len(observed)
+        for row in edges
+    ):
+        raise ArtifactValidationError(
+            "Native contact denominator differs from observed population"
+        )
+    if "rg" in completed:
+        rg = _read_frame_csv(directory / "rg_timeseries.csv", _CSV_HEADER)
+        if tuple(
+            (
+                row["condition_name"],
+                int(row["frame_index"]),
+                float(row["time_ps"]) if row["time_ps"] else None,
+            )
+            for row in rg
+        ) != tuple((condition, i, t) for i, t in observed):
+            raise ArtifactValidationError(
+                "Native Rg observations differ from observed source frames"
+            )
+
+
+def _validate_frame_records(
+    base: Path,
+    config: RunConfig,
+    plan: RunPlan,
+    summary: FrameOnlyRunSummary,
+    provenance: RunProvenance,
+    runtime: RuntimeMetadata,
+) -> dict[InputIdentity, FrameEvidence | VerifiedFrameEvidence]:
+    from mania.preprocessing.frame_evidence import FrameEvidence, VerifiedFrameEvidence
+    from mania.preprocessing.namd_runtime import recheck_frame_only_input
+    from mania.run_provenance import (
+        FrameOnlyRunProvenance,
+        TimeAwareRunProvenance,
+        observed_sampling,
+    )
+    from mania.runtime_metadata import FrameOnlyRuntimeMetadata
+
+    if (
+        not isinstance(provenance, (FrameOnlyRunProvenance, TimeAwareRunProvenance))
+        or not isinstance(runtime, FrameOnlyRuntimeMetadata)
+        or summary.frame_evidence != provenance.frame_evidence
+        or summary.frame_evidence != runtime.frame_evidence
+        or runtime.metadata_path != summary.runtime_metadata_path
+    ):
+        raise ArtifactValidationError(
+            "Frame evidence summary/provenance/runtime differs"
+        )
+    references = {ref.path: ref for ref in summary.frame_evidence}
+    published_coordinates = {
+        artifact.path
+        for artifact in plan.expected_artifacts
+        if artifact.producer_method in _FRAME_METHODS
+    } & {ref.path for ref in summary.artifact_references}
+    owned_paths = (
+        base / "summary.json",
+        *(base / ref.path for ref in summary.artifact_references),
+    )
+    plan_inputs = {
+        item.input_identity: item
+        for item in (
+            *(plan.frame_only_inputs or ()),
+            *(plan.verified_segment_inputs or ()),
+        )
+    }
+    input_count = runtime.performance.condition_count
+    active_positions = plan.path_identity_map[:input_count]
+    sampling = {s.input_identity: s for s in provenance.sampling_by_condition}
+    if (
+        input_count > len(config.systems)
+        or (
+            summary.status in ("completed", "completed_with_skips")
+            and input_count != len(config.systems)
+        )
+        or tuple(sampling) != tuple(p.input_identity for p in active_positions)
+    ):
+        raise ArtifactValidationError("Runtime source conditions differ")
+    records: dict[InputIdentity, FrameEvidence | VerifiedFrameEvidence] = {}
+    observed_count = 0
+    for position, system in zip(plan.path_identity_map, config.systems, strict=True):
+        condition = _condition_label(position)
+        sample = sampling.get(position.input_identity)
+        requested = (
+            system.physical_time
+            if isinstance(provenance, TimeAwareRunProvenance)
+            and system.physical_time is not None
+            else system.frames
+        )
+        if sample is not None and (
+            sample.condition != condition or sample.requested != requested
+        ):
+            raise ArtifactValidationError("Per-input provenance sampling differs")
+        methods = tuple(
+            m for m in summary.methods if m.identity == position.input_identity
+        )
+        if not system.derived_input:
+            if isinstance(provenance, TimeAwareRunProvenance) and sample is not None:
+                _validate_native_sampling(
+                    base / position.directory / "preprocessing",
+                    system,
+                    condition,
+                    sample.effective,
+                    methods,
+                    owned_paths,
+                )
+            if sample is not None and sample.effective is not None:
+                observed_count += sample.effective.sampled_frame_count
+            continue
+        needs_evidence = any(
+            m.method_id in _FRAME_METHODS and m.status == "completed" for m in methods
+        ) or any(
+            path.startswith(position.directory + "/") for path in published_coordinates
+        )
+        reference = references.pop(
+            position.directory + "/preprocessing/frame_evidence.json", None
+        )
+        effective = None
+        if reference is None:
+            if needs_evidence:
+                raise ArtifactValidationError(
+                    "Measured derived input lacks frame evidence"
+                )
+        else:
+            model = VerifiedFrameEvidence if system.verified_segments else FrameEvidence
+            if reference.schema_version != model.model_fields["schema_version"].default:
+                raise ArtifactValidationError(
+                    "Frame evidence reference/time policy differs"
+                )
+            record = read_closed_model(base / reference.path, model)
+            try:
+                bindings = recheck_frame_only_input(system, excluded_paths=owned_paths)
+                physical_plan = record.validate_binding(
+                    system, config.project, bindings, methods
+                )
+                if system.verified_segments and system.pbc.mode == "prepared":
+                    from mania.preprocessing.run_execution import _check_loaded_binding
+
+                    _check_loaded_binding(system, bindings, excluded_paths=owned_paths)
+            except (OSError, ValueError) as exc:
+                raise ArtifactValidationError(
+                    f"Frame evidence source binding differs: {exc}"
+                ) from exc
+            planned = plan_inputs.get(position.input_identity)
+            if (
+                sample is None
+                or planned is None
+                or record.source_frame_count != planned.available_frames
+                or record.indexes != planned.selected_indexes
+                or (
+                    system.verified_segments
+                    and getattr(planned, "lineage_sha256", None)
+                    != bindings.sources["lineage"].sha256
+                )
+            ):
+                raise ArtifactValidationError(
+                    "Frame evidence and planned selector differ"
+                )
+            records[position.input_identity] = record
+            observed = record.observed_samples
+            observed_count += len(observed)
+            effective = observed_sampling(
+                record.source_frame_count,
+                observed,
+                exact_times_ps=tuple(f.time_ps for f in bindings.lineage.frames)
+                if bindings.lineage is not None
+                else None,
+            )
+            evidence_path = base / reference.path
+            _validate_frame_tables(evidence_path, record, condition, methods)
+            if isinstance(record, VerifiedFrameEvidence):
+                from mania.preprocessing.physical_time_execution_io import (
+                    read_preprocessing_temporal_execution,
+                )
+                from mania.preprocessing.run_execution import resolve_temporal_execution
+
+                temporal_path = evidence_path.with_name("temporal_execution.json")
+                if temporal_path.is_file():
+                    temporal = read_preprocessing_temporal_execution(temporal_path)
+                    if temporal != resolve_temporal_execution(
+                        system, config.project, condition, physical_plan
+                    ):
+                        raise ArtifactValidationError(
+                            "Physical window sampling differs from verified time"
+                        )
+                    _bind_verified_window_observations(
+                        evidence_path.parent, temporal, record
+                    )
+            bindings.assert_unchanged()
+        if sample is not None and sample.effective != effective:
+            raise ArtifactValidationError("Derived input provenance sampling differs")
+    if references:
+        raise ArtifactValidationError(
+            "Frame evidence is not owned by a configured input"
+        )
+    actual_count = runtime.performance.sampled_frame_count
+    if (
+        actual_count != observed_count
+        or runtime.performance.wall_clock_seconds
+        != (provenance.ended_at_utc - provenance.started_at_utc).total_seconds()
+        or runtime.performance.seconds_per_sampled_frame
+        != (
+            runtime.performance.wall_clock_seconds / actual_count
+            if actual_count
+            else None
+        )
+    ):
+        raise ArtifactValidationError("Runtime performance contradicts frame evidence")
+    return records
+
+
+def _check_contact_observation_roster(
+    evidence: VerifiedFrameEvidence, completed_counts: dict[int, int]
+) -> None:
+    if set(completed_counts) != set(evidence.indexes):
+        raise ArtifactValidationError("Retained contact observation frames differ")
+    expected = tuple(
+        (frame.requested_ordinal, "missing", None, "requested_time_not_observed")
+        if frame.file_index is None
+        else (
+            frame.requested_ordinal,
+            "completed",
+            completed_counts[frame.file_index],
+            None,
+        )
+        for frame in evidence.frames
+    )
+    observations = evidence.layers["contacts"].observations
+    if (
+        tuple(
+            (o.requested_ordinal, o.state, o.row_count, o.reason) for o in observations
+        )
+        != expected
+    ):
+        raise ArtifactValidationError(
+            "Requested contact observations differ from resolved and missing frames"
+        )
+
+
+def _bind_verified_window_observations(
+    directory: Path, temporal: Any, evidence: VerifiedFrameEvidence
+) -> None:
+    from collections import Counter
+
+    from mania.preprocessing.perframe_observations import (
+        PERFRAME_COMPLETION_FILENAME,
+        read_perframe_observations,
+    )
+    from mania.preprocessing.trajectory_protein_contact_export import (
+        PROTEIN_CONTACT_PERFRAME_COLUMNS,
+        _artifact_rows,
+    )
+
+    observations = directory / "observations"
+    if not (observations / PERFRAME_COMPLETION_FILENAME).is_file():
+        # A failed publication can preserve a window plan before writing observations.
+        # The completed-method graph separately requires the archived observations.
+        return
+    saved = read_perframe_observations(observations, temporal)
+    (result,) = saved.protein.condition_results
+    _, rows = _artifact_rows(result, require_complete_population=True)
+    counts = Counter(row["frame_index"] for row in rows)
+    _check_contact_observation_roster(
+        evidence, {f.frame_index: counts[f.frame_index] for f in result.frame_results}
+    )
+    expected = tuple({key: str(value) for key, value in row.items()} for row in rows)
+    if (
+        _read_frame_csv(
+            directory / "protein_contacts_perframe.csv",
+            PROTEIN_CONTACT_PERFRAME_COLUMNS,
+        )
+        != expected
+    ):
+        raise ArtifactValidationError(
+            "Retained physical window contacts differ from verified frame observations"
+        )
+    lipid = directory / "protein_lipid_contacts_by_window_source.csv"
+    glycan = directory / "protein_glycan_contacts_by_window_source.csv"
+    if lipid.is_file() or glycan.is_file():
+        from mania.preprocessing.specialized_contact_execution import (
+            build_specialized_contact_source_tables,
+        )
+
+        expected_lipid, expected_glycan = build_specialized_contact_source_tables(
+            saved.specialized, temporal
+        )
+        if (
+            lipid.is_file() and read_protein_lipid_window_csv(lipid) != expected_lipid
+        ) or (
+            glycan.is_file()
+            and read_protein_glycan_window_csv(glycan) != expected_glycan
+        ):
+            raise ArtifactValidationError(
+                "Specialized windows differ from verified per-frame observations"
+            )
+
+
+def _read_frame_csv(path: Path, columns: tuple[str, ...]) -> tuple[dict[str, str], ...]:
+    import csv
+
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if tuple(reader.fieldnames or ()) != columns:
+            raise ArtifactValidationError(f"Frame table columns differ: {path.name}")
+        rows = tuple(reader)
+    if any(None in row or None in row.values() for row in rows):
+        raise ArtifactValidationError(f"Malformed frame table row: {path.name}")
+    return rows
+
+
+def _validate_frame_tables(
+    evidence_path: Path,
+    evidence: FrameEvidence | VerifiedFrameEvidence,
+    condition: str,
+    methods: Any,
+) -> None:
+    by_method = {m.method_id: m for m in methods}
+    directory = evidence_path.parent
+    if "contacts" in evidence.layers:
+        contacts = by_method["contacts"]
+        _validate_frame_contacts(
+            directory,
+            evidence,
+            condition,
+            contacts.effective_parameters,
+            missing_population=(
+                contacts.status == "not_applicable"
+                and contacts.reason_code == "requested_contact_observations_missing"
+            ),
+            allow_unwritten=(
+                contacts.status in ("failed", "cancelled")
+                and contacts.reason_code == "contact_perframe_write_failed"
+            ),
+        )
+    if "rg" in evidence.layers:
+        from math import isfinite
+
+        from mania.preprocessing.trajectory_rg import _DEFAULT_RG_UNIT
+        from mania.preprocessing.trajectory_rg_export import _CSV_HEADER
+
+        layer = evidence.layers["rg"]
+        rg = by_method["rg"]
+        include_failures = rg.effective_parameters.include_failed_frames
+        unpublished = (
+            rg.status in ("failed", "cancelled")
+            and rg.reason_code == "rg_timeseries_write_failed"
+        )
+        if any(
+            o.row_count not in (0, 1, None)
+            or (
+                (layer.status == "completed" or unpublished)
+                and o.state == "completed"
+                and o.row_count != 1
+            )
+            or (
+                o.row_count == 1
+                and o.state != "completed"
+                and (o.state != "failed" or not include_failures)
+            )
+            for o in layer.observations
+        ):
+            raise ArtifactValidationError("Rg frame row count contradicts completion")
+        counts = {
+            evidence.frames[o.requested_ordinal].file_index: o.state == "completed"
+            for o in layer.observations
+            if o.row_count
+        }
+        times = _frame_time_text(evidence)
+        path = directory / "rg_timeseries.csv"
+        if unpublished:
+            # The ledger retains the computed observations and staged row counts.
+            # The failed publication leaves no owned Rg rows to validate.
+            if path.exists():
+                raise ArtifactValidationError(
+                    "Unpublished Rg table unexpectedly exists"
+                )
+            return
+        rows = _read_frame_csv(path, _CSV_HEADER) if path.is_file() else ()
+        if tuple(int(row["frame_index"]) for row in rows) != tuple(counts) or (
+            layer.status == "completed" and not rows
+        ):
+            raise ArtifactValidationError("Rg frame indexes/counts differ")
+        for row in rows:
+            passed = counts[int(row["frame_index"])]
+            value = row["rg_value"]
+            if (
+                row["condition_name"] != condition
+                or row["time_ps"] != times[int(row["frame_index"])]
+                or row["rg_unit"] != _DEFAULT_RG_UNIT
+                or row["frame_passed"] != ("true" if passed else "false")
+                or (
+                    passed
+                    and (not value or not isfinite(float(value)) or float(value) < 0)
+                )
+                or (not passed and value)
+            ):
+                raise ArtifactValidationError(
+                    "Rg frame time, source, unit or completion differs"
+                )
+
+
+def _frame_time_text(
+    evidence: FrameEvidence | VerifiedFrameEvidence,
+) -> dict[int, str]:
+    return {
+        frame.file_index: (
+            ""
+            if frame.scientific_time_ps is None
+            else str(float(frame.scientific_time_ps))
+        )
+        for frame in evidence.frames
+        if frame.file_index is not None
+    }
+
+
+def _validate_frame_contacts(
+    directory: Path,
+    evidence: FrameEvidence | VerifiedFrameEvidence,
+    condition: str,
+    options: Any,
+    *,
+    missing_population: bool,
+    allow_unwritten: bool,
+) -> None:
+    from collections import Counter
+
+    from mania.constants import EDGE_TYPE_PRIORITY
+    from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
+    from mania.preprocessing.trajectory_contact_accumulator import (
+        InteractionAccumulator,
+    )
+    from mania.preprocessing.trajectory_contacts_export import (
+        _AGGREGATE_CSV_HEADER,
+        _TYPED_AGGREGATE_CSV_HEADER,
+        _aggregate_row,
+    )
+    from mania.preprocessing.trajectory_preprocessing_manifests import (
+        build_edge_semantics_manifest,
+    )
+    from mania.preprocessing.trajectory_protein_contact_export import (
+        PROTEIN_CONTACT_EDGE_COLUMNS,
+        PROTEIN_CONTACT_PERFRAME_COLUMNS,
+        _edge_row,
+        _remember_identity,
+        _ResidueIdentity,
+    )
+
+    layer = evidence.layers["contacts"]
+    if any(
+        o.state != "completed" and o.row_count not in (None, 0)
+        for o in layer.observations
+    ):
+        raise ArtifactValidationError(
+            "Incomplete contact observation has scientific rows"
+        )
+    path = directory / "protein_contacts_perframe.csv"
+    static = directory / "protein_contact_edges.csv"
+    aggregate = directory / "contact_edges.csv"
+    semantics = directory / "edge_semantics.json"
+    if len(evidence.indexes) != len(evidence.frames) and (
+        static.exists() or aggregate.exists() or semantics.exists()
+    ):
+        raise ArtifactValidationError(
+            "Missing requested observations cannot support a full-population aggregate"
+        )
+    if not path.is_file() and any(o.state == "completed" for o in layer.observations):
+        if allow_unwritten and not (static.exists() or aggregate.exists()):
+            return
+        raise ArtifactValidationError(
+            "Completed contact observations lack per-frame rows"
+        )
+    rows = (
+        _read_frame_csv(path, PROTEIN_CONTACT_PERFRAME_COLUMNS)
+        if path.is_file()
+        else ()
+    )
+    expected_counts = {
+        evidence.frames[o.requested_ordinal].file_index: o.row_count
+        for o in layer.observations
+        if o.state == "completed" and o.row_count
+    }
+    counts = Counter(int(row["frame_index"]) for row in rows)
+    if counts != expected_counts:
+        raise ArtifactValidationError("Contact rows/counts contradict frame completion")
+    if missing_population:
+        from mania.preprocessing.frame_evidence import VerifiedFrameEvidence
+
+        if not isinstance(evidence, VerifiedFrameEvidence) or len(
+            evidence.indexes
+        ) == len(evidence.frames):
+            raise ArtifactValidationError(
+                "Missing contact observations lack a missing request"
+            )
+        _check_contact_observation_roster(
+            evidence, {i: counts[i] for i in evidence.indexes}
+        )
+    accumulator = InteractionAccumulator()
+    identities: dict[int | str, _ResidueIdentity] = {}
+    distances: dict[tuple[int, int, str], list[float]] = {}
+    row_keys = []
+    times = _frame_time_text(evidence)
+    for row in rows:
+        idx = int(row["frame_index"])
+        if (
+            row["condition"] != condition
+            or row["time_ps"] != times[idx]
+            or row["edge_type"] not in EDGE_TYPE_PRIORITY
+        ):
+            raise ArtifactValidationError(
+                "Contact frame time, source or interaction differs"
+            )
+        i, j = (int(row["residue_index_" + suffix]) for suffix in ("i", "j"))
+        if not 0 <= i < j or not row["resname_i"] or not row["resname_j"]:
+            raise ArtifactValidationError("Invalid contact residue pair identity")
+        for atom, suffix in ((i, "i"), (j, "j")):
+            _remember_identity(
+                identities,
+                _ResidueIdentity(
+                    atom,
+                    row["resid_" + suffix],
+                    row["resname_" + suffix],
+                    row["segment_id_" + suffix],
+                ),
+            )
+        edge_type = row["edge_type"]
+        distance = float(row["distance_A"])
+        row_keys.append((idx, i, j, edge_type))
+        accumulator.add(
+            condition_name=condition,
+            frame_index=idx,
+            resid_i=i,
+            resid_j=j,
+            edge_type=edge_type,
+            distance_A=distance,
+        )
+        distances.setdefault((i, j, edge_type), []).append(distance)
+    if row_keys != sorted(set(row_keys)):
+        raise ArtifactValidationError(
+            "Contact typed frame rows repeat or are out of order"
+        )
+    if layer.status != "completed":
+        if not static.exists() and not aggregate.exists():
+            return
+        if (
+            tuple(
+                evidence.frames[o.requested_ordinal].file_index
+                for o in layer.observations
+                if o.state == "completed"
+            )
+            != evidence.indexes
+        ):
+            raise ArtifactValidationError(
+                "Incomplete contact population has a full-window aggregate"
+            )
+        frame_count = len(evidence.indexes)
+    else:
+        frame_count = len(evidence.complete_indexes("contacts"))
+    if not path.is_file() or frame_count == 0:
+        raise ArtifactValidationError("Complete contact population lacks observations")
+    if (semantics.exists() or layer.status == "completed") and (
+        read_strict_json(semantics) != build_edge_semantics_manifest()
+    ):
+        raise ArtifactValidationError("Contact edge semantics differ")
+    interactions = accumulator.finalize(frame_count=frame_count)
+    expected_static = tuple(
+        {key: str(value) for key, value in _edge_row(a, identities).items()}
+        for a in interactions
+        if a.contact_freq >= options.min_frequency
+    )
+    if (static.exists() or layer.status == "completed") and (
+        _read_frame_csv(static, PROTEIN_CONTACT_EDGE_COLUMNS) != expected_static
+    ):
+        raise ArtifactValidationError(
+            "Static contact frequencies contradict completed frame population"
+        )
+    if not aggregate.exists() and layer.status != "completed":
+        return
+    typed = any(a.edge_type != "residue_contact" for a in interactions)
+    columns = _TYPED_AGGREGATE_CSV_HEADER if typed else _AGGREGATE_CSV_HEADER
+    for row in _read_frame_csv(aggregate, columns):
+        source_index = int(row["source_residue_index"])
+        target_index = int(row["target_residue_index"])
+        i, j = sorted((source_index, target_index))
+        edge_type = row.get("edge_type", "residue_contact")
+        observed = distances.pop((i, j, edge_type), None)
+        if observed is None:
+            raise ArtifactValidationError(
+                "Contact aggregate edge differs from per-frame observations"
+            )
+        source, target = identities[source_index], identities[target_index]
+        # Per-frame evidence orders pairs by index. The generic exporter retains
+        # source and target orientation, so look up each side by its actual index.
+        expected = _aggregate_row(
+            (
+                condition,
+                source_index,
+                target_index,
+                source.resid,
+                target.resid,
+                source.resname,
+                target.resname,
+                source.segment_id,
+                target.segment_id,
+                options.distance_unit,
+                options.atom_filter,
+                edge_type,
+            ),
+            observed,
+            frame_count,
+            include_edge_type=typed,
+        )
+        for field, value in zip(columns, expected, strict=True):
+            if row[field] != value:
+                raise ArtifactValidationError(
+                    f"Contact aggregate {field} differs from per-frame observations "
+                    "or effective options"
+                )
+    if distances:
+        raise ArtifactValidationError(
+            "Contact aggregate lacks edges from per-frame observations"
+        )
+
+
+def _validate_frame_measurement(
+    measurement: Any, evidence: FrameEvidence | VerifiedFrameEvidence, method: str
+) -> None:
+    context = measurement if method == "rmsd" else measurement.context
+    rows = context.rows if method == "rmsd" else context.samples
+    layer = evidence.layers[method]
+    samples = evidence.frames[:: layer.stride]
+    physical = getattr(evidence.frames[0], "requested_time_ps", None) is not None
+    if (
+        context.sampling_kind != ("physical" if physical else "frame")
+        or getattr(context, "source_frame_count", evidence.source_frame_count)
+        != evidence.source_frame_count
+        or tuple(row.runtime_frame_index for row in rows)
+        != tuple(frame.file_index for frame in samples)
+    ):
+        raise ArtifactValidationError(f"{method.upper()} frame lineage differs")
+
+    def check_time(rows: Any, expected: Any) -> None:
+        for pos, (row, frame) in enumerate(zip(rows, expected, strict=True)):
+            requested = getattr(frame, "requested_time_ps", None)
+            actual = (
+                None
+                if frame.scientific_time_ps is None
+                else float(frame.scientific_time_ps)
+            )
+            resolved_state = "resolved" if method == "rmsd" else "observed"
+            prepared_index = (
+                frame.file_index
+                if method != "rmsd"
+                and context.pbc.mode == "prepared"
+                and (physical or actual is not None)
+                else None
+            )
+            if (
+                row.requested_sample_index != pos
+                or row.runtime_frame_index != frame.file_index
+                or row.source_frame_index != frame.file_index
+                or row.prepared_frame_index != prepared_index
+                or row.state
+                != ("missing" if frame.file_index is None else resolved_state)
+                or row.requested_time_ps != requested
+                or row.actual_time_ps != actual
+                or row.time_delta_ps != getattr(frame, "time_delta_ps", None)
+                or (method != "rmsd" and row.reason != getattr(frame, "reason", None))
+            ):
+                raise ArtifactValidationError(
+                    f"{method.upper()} sample index/time differs"
+                )
+
+    check_time(rows, samples)
+    if method == "sasa" and measurement.sampling is not None:
+        check_time(measurement.sampling.global_samples, evidence.frames)
+        if measurement.sampling.selected_global_ordinals != tuple(
+            sample.requested_ordinal for sample in samples
+        ):
+            raise ArtifactValidationError(
+                "SASA stride differs from requested frame evidence"
+            )
+    measured_rows = len(measurement.options.variants) if method == "sasa" else 1
+    if any(
+        o.row_count != (None if o.state == "missing" else measured_rows)
+        for o in layer.observations
+    ):
+        raise ArtifactValidationError(f"{method.upper()} observation row count differs")
+
+
+def _validate_frame_rmsd_sources(
+    measurement: Any, evidence: FrameEvidence | VerifiedFrameEvidence, root: Path
+) -> None:
+    observed = tuple(
+        (a.role, a.path, a.sha256, a.source_identity)
+        for a in measurement.authority
+        if a.role in ("topology", "trajectory")
+    )
+    expected = tuple(
+        (
+            role,
+            Path(source.path).relative_to(root).as_posix(),
+            source.sha256,
+            evidence.identity,
+        )
+        for role, source in (
+            ("topology", evidence.sources["derived_psf"]),
+            ("trajectory", evidence.sources["derived_dcd"]),
+        )
+    )
+    if observed != expected:
+        raise ArtifactValidationError("RMSD topology/trajectory source binding differs")
 
 
 def _serialized_rows(
@@ -575,7 +1568,13 @@ def _serialized_rows(
     return stream.getvalue().encode("utf-8")
 
 
-def _validate_retained_analysis(base: Path, position: object, methods: object) -> None:
+def _validate_retained_analysis(
+    base: Path,
+    position: object,
+    methods: object,
+    *,
+    frame_record: FrameEvidence | VerifiedFrameEvidence | None = None,
+) -> None:
     from typing import Any, cast
 
     from mania.analysis import (
@@ -588,6 +1587,10 @@ def _validate_retained_analysis(base: Path, position: object, methods: object) -
         temporal,
         temporal_rin_metrics,
         temporal_rin_windows,
+    )
+    from mania.preprocessing.frame_evidence import (
+        VerifiedFileFrame,
+        VerifiedFrameEvidence,
     )
 
     p = cast(Any, position)
@@ -637,7 +1640,11 @@ def _validate_retained_analysis(base: Path, position: object, methods: object) -
             # from filenames or biological identities.
             row = next(csv.DictReader(stream), None)
         source_condition = (
-            row["condition"] if row is not None else p.input_identity.condition
+            _condition_label(p)
+            if frame_record is not None
+            else row["condition"]
+            if row is not None
+            else p.input_identity.condition
         )
         if source_condition is None:
             raise ArtifactValidationError("Temporal source condition is unestablished")
@@ -652,6 +1659,20 @@ def _validate_retained_analysis(base: Path, position: object, methods: object) -
             preprocessing / "protein_contacts_perframe.csv",
             condition=source_condition,
             config=config,
+            completed_frame_indexes=(
+                frame_record.complete_indexes("contacts")
+                if frame_record is not None
+                else None
+            ),
+            completed_frame_times_ps=(
+                {
+                    frame.file_index: float(frame.scientific_time_ps)
+                    for frame in frame_record.frames
+                    if isinstance(frame, VerifiedFileFrame)
+                }
+                if isinstance(frame_record, VerifiedFrameEvidence)
+                else None
+            ),
         )
         if "temporal_rin" in requested:
             result_t = temporal_rin_metrics.compute_temporal_rin_metrics(
@@ -1131,6 +2152,8 @@ def _validate_exploratory_bindings(
         raise ArtifactValidationError(
             "Provenance output graph differs from published sources"
         )
+    if provenance.schema_version != refs[marker].schema_version:
+        raise ArtifactValidationError("Exploratory provenance version differs")
     expected = {(r.role, r.path) for r in refs if r.path != summary.inventory_path} | {
         ("run_summary", "summary.json")
     }
@@ -1249,6 +2272,8 @@ def _validate_atomic_measurement(
     plan: Any,
     summary: Any,
     provenance: Any,
+    *,
+    frame_record: FrameEvidence | VerifiedFrameEvidence | None = None,
 ) -> None:
     from mania.preprocessing import run_execution as adapters
     from mania.preprocessing.run_execution import InputExecution
@@ -1263,7 +2288,11 @@ def _validate_atomic_measurement(
         else read_sasa_measurement(directory)
     )
     context = measurement.context
-    adapters.validate_authorities(config)
+    if frame_record is None:
+        preflight_config = config.model_copy()
+        if provenance.command[3] != "Python-RunConfig":
+            preflight_config._config_path = Path(provenance.command[3])
+        adapters.validate_authorities(preflight_config)
     requested = next(
         (
             s
@@ -1326,15 +2355,13 @@ def _validate_atomic_measurement(
     }
     if actual_roles != roles:
         raise ArtifactValidationError("Missing atomic method output")
-    root = (
-        system.input_binding_path.parent
-        if system.input_binding_path
-        else Path(provenance.command[3]).parent
-        if provenance.command[3] != "Python-RunConfig"
-        else system.topology.parent
-    )
+    root = _source_root(system, provenance)
     execution = InputExecution(system, [])
     execution.values.update(project=config.project, config_root=root)
+    if frame_record is not None:
+        execution.values["verified_sources"] = {
+            Path(source.path): source.sha256 for source in frame_record.sources.values()
+        }
     reference = options.reference if method.method_id == "rmsf" else None
     legacy_root = (
         None
@@ -1346,7 +2373,11 @@ def _validate_atomic_measurement(
     )
     samples = context.samples
     sampling = getattr(measurement, "sampling", None)
-    if sampling is not None:
+    if frame_record is not None:
+        _validate_frame_measurement(measurement, frame_record, method.method_id)
+        if sampling is not None:
+            samples = sampling.global_samples
+    elif sampling is not None:
         samples = sampling.global_samples
         position = next(
             p for p in plan.path_identity_map if p.input_identity == context.identity

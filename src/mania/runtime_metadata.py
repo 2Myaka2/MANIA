@@ -6,9 +6,13 @@ from datetime import UTC, datetime
 from importlib import metadata
 from math import isfinite
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mania.run_summary import ArtifactReference
 
 RUNTIME_METADATA_SCHEMA_VERSION = "mania.runtime_metadata.v0.1"
+FRAME_RUNTIME_METADATA_SCHEMA_VERSION = "mania.runtime_metadata.v0.2"
 RUNTIME_METADATA_KIND = "mania_runtime_metadata"
 RUNTIME_METADATA_FILENAME = "runtime_metadata.json"
 
@@ -242,6 +246,37 @@ class RuntimeMetadata:
         }
 
 
+@dataclass(frozen=True)
+class FrameOnlyRuntimeMetadata(RuntimeMetadata):
+    frame_evidence: tuple["ArtifactReference", ...]
+    schema_version: str = field(
+        default=FRAME_RUNTIME_METADATA_SCHEMA_VERSION, init=False
+    )
+
+    def __post_init__(self) -> None:
+        from mania.run_summary import validate_frame_references
+
+        super().__post_init__()
+        if self.workflow != "mania.run":
+            raise ValueError("Frame evidence requires mania.run runtime metadata")
+        validate_frame_references(
+            self.frame_evidence,
+            verified_segments=isinstance(self, VerifiedRuntimeMetadata),
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        result = super().to_dict()
+        result["frame_evidence"] = [
+            ref.model_dump(mode="json") for ref in self.frame_evidence
+        ]
+        return result
+
+
+@dataclass(frozen=True)
+class VerifiedRuntimeMetadata(FrameOnlyRuntimeMetadata):
+    schema_version: str = field(default="mania.runtime_metadata.v0.3", init=False)
+
+
 def build_runtime_metadata(
     *,
     run_id: str,
@@ -250,16 +285,20 @@ def build_runtime_metadata(
     metadata_path: str,
     environment: RuntimeEnvironment,
     performance: RuntimePerformance,
+    frame_evidence: tuple["ArtifactReference", ...] | None = None,
+    verified_segments: bool = False,
 ) -> RuntimeMetadata:
     """Compose supplied snapshots without collecting any additional metadata."""
-    return RuntimeMetadata(
-        run_id=run_id,
-        workflow=workflow,
-        scope=scope,
-        metadata_path=metadata_path,
-        environment=environment,
-        performance=performance,
-    )
+    arguments = (run_id, workflow, scope, metadata_path, environment, performance)
+    if verified_segments:
+        if frame_evidence is None:
+            raise ValueError(
+                "Verified runtime metadata requires frame evidence references"
+            )
+        return VerifiedRuntimeMetadata(*arguments, frame_evidence=frame_evidence)
+    if frame_evidence is not None:
+        return FrameOnlyRuntimeMetadata(*arguments, frame_evidence=frame_evidence)
+    return RuntimeMetadata(*arguments)
 
 
 __all__ = [

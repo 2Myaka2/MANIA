@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Integral
 from typing import Any, TypeAlias, cast
@@ -1132,14 +1132,23 @@ def compute_condition_contacts(
     source_frame_indexes: tuple[int, ...] | None = None,
     progress_callback: ContactProgressCallback | None = None,
     selected_frame_observer: Callable[[str, int, float | None], None] | None = None,
+    resolved_frames: Iterable[tuple[int, object]] | None = None,
+    resolved_time_available: bool = False,
+    frame_result_observer: (
+        Callable[[PreprocessingContactFrameResult], None] | None
+    ) = None,
 ) -> PreprocessingConditionContactsResult:
-    """Compute per-frame contacts from one already loaded condition."""
+    """Compute contacts, optionally using an already resolved frame roster."""
     selected_options = options or PreprocessingContactDetectionOptions()
     selected_limits = _contact_computation_limits(computation_limits)
     if source_frame_indexes is not None and frame_sampling is not None:
         raise ValueError(
             "source_frame_indexes and frame_sampling are mutually exclusive"
         )
+    if resolved_frames is not None and (
+        source_frame_indexes is not None or frame_sampling is not None
+    ):
+        raise ValueError("Resolved frame-only samples cannot be sampled again")
     selected_frame_sampling = _frame_sampling_options(frame_sampling)
     option_issue = _unsupported_options_issue(selected_options)
     if option_issue is not None:
@@ -1224,12 +1233,25 @@ def compute_condition_contacts(
     contact_atom_cache = tuple(
         entry for entry in atom_cache if entry.contact_eligible
     )
+    if resolved_frames is not None:
+        discrepancy = _reviewed_hydrogen_discrepancy(contact_atom_cache)
+        if discrepancy is not None:
+            return _condition_contacts_result(
+                condition_load_result.condition_name,
+                selected_options,
+                selected_limits,
+                status="failed",
+                issues=(discrepancy,),
+            )
     candidate_pair_count = _candidate_pair_count(contact_atom_cache)
     atom_distance_evaluation_count = _atom_distance_evaluation_count(
         contact_atom_cache
     )
-    frame_time_ps = _usable_non_negative_float(
-        condition_load_result.runtime_input.frame_time_ps
+    frame_only = resolved_frames is not None and not resolved_time_available
+    frame_time_ps = (
+        None if resolved_frames is not None else _usable_non_negative_float(
+            condition_load_result.runtime_input.frame_time_ps
+        )
     )
     frame_results: list[PreprocessingContactFrameResult] = []
     representative_ca_coordinates: tuple[PreprocessingCaCoordinate, ...] = ()
@@ -1257,7 +1279,8 @@ def compute_condition_contacts(
     )
     try:
         trajectory_iterator = iter(
-            trajectory_frame_selection.iter_selected_trajectory_frames(
+            resolved_frames if resolved_frames is not None
+            else trajectory_frame_selection.iter_selected_trajectory_frames(
                 cast(Iterable[object], trajectory), source_frame_indexes,
             )
             if source_frame_indexes is not None
@@ -1290,6 +1313,7 @@ def compute_condition_contacts(
                     frame_index=frame_index,
                     timestep=timestep,
                     frame_time_ps=frame_time_ps,
+                    frame_only=frame_only,
                     atom_cache=atom_cache,
                     contact_atom_cache=contact_atom_cache,
                     candidate_pair_count=candidate_pair_count,
@@ -1304,7 +1328,7 @@ def compute_condition_contacts(
                 frame_result = PreprocessingContactFrameResult(
                     condition_name=condition_load_result.condition_name,
                     frame_index=frame_index,
-                    time_ps=_frame_time(
+                    time_ps=None if frame_only else _frame_time(
                         timestep,
                         frame_index,
                         frame_time_ps,
@@ -1327,6 +1351,8 @@ def compute_condition_contacts(
                     frame_result.time_ps,
                 )
             frame_results.append(frame_result)
+            if frame_result_observer is not None:
+                frame_result_observer(frame_result)
 
     if not frame_results and not condition_issues:
         condition_issues.append(
@@ -1497,6 +1523,7 @@ def _compute_contact_frame(
     options: PreprocessingContactDetectionOptions,
     computation_limits: PreprocessingContactComputationLimits,
     progress_callback: ContactProgressCallback | None,
+    frame_only: bool = False,
 ) -> PreprocessingContactFrameResult:
     _emit_progress(
         progress_callback,
@@ -1543,7 +1570,11 @@ def _compute_contact_frame(
         return PreprocessingContactFrameResult(
             condition_name=condition_name,
             frame_index=frame_index,
-            time_ps=_frame_time(timestep, frame_index, frame_time_ps),
+            time_ps=(
+                None
+                if frame_only
+                else _frame_time(timestep, frame_index, frame_time_ps)
+            ),
             contacts=(),
             issues=tuple(issues),
         )
@@ -1629,7 +1660,9 @@ def _compute_contact_frame(
     return PreprocessingContactFrameResult(
         condition_name=condition_name,
         frame_index=frame_index,
-        time_ps=_frame_time(timestep, frame_index, frame_time_ps),
+        time_ps=(
+            None if frame_only else _frame_time(timestep, frame_index, frame_time_ps)
+        ),
         contacts=tuple(contacts),
         backbone_observations=backbone_observations,
         issues=tuple(issues),
@@ -1746,14 +1779,27 @@ def _residue_chemistry_candidate(
 
 
 def _bonded_hydrogen_coordinates(atom: object) -> tuple[_Coordinate, ...]:
+    coordinates: list[_Coordinate] = []
+    for partner in _bonded_partners(atom):
+        if not _is_hydrogen(partner):
+            continue
+        raw_position, has_position = _read_attribute(partner, _POSITION_ATTRIBUTE)
+        if not has_position or raw_position is None:
+            continue
+        coordinate = _coordinate(raw_position)
+        if coordinate is not None and coordinate not in coordinates:
+            coordinates.append(coordinate)
+    return tuple(coordinates)
+
+
+def _bonded_partners(atom: object) -> Iterator[object]:
     bonds, has_bonds = _read_attribute(atom, "bonds")
     if not has_bonds or bonds is None:
-        return ()
-    coordinates: list[_Coordinate] = []
+        return
     try:
         bond_items = tuple(cast(Iterable[object], bonds))
     except Exception:
-        return ()
+        return
     for bond in bond_items:
         partner_method = getattr(cast(Any, bond), "partner", None)
         if not callable(partner_method):
@@ -1762,18 +1808,32 @@ def _bonded_hydrogen_coordinates(atom: object) -> tuple[_Coordinate, ...]:
             partner = partner_method(atom)
         except Exception:
             continue
-        if partner is None or not _is_hydrogen(partner):
-            continue
-        raw_position, has_position = _read_attribute(
-            partner,
-            _POSITION_ATTRIBUTE,
-        )
-        if not has_position or raw_position is None:
-            continue
-        coordinate = _coordinate(raw_position)
-        if coordinate is not None and coordinate not in coordinates:
-            coordinates.append(coordinate)
-    return tuple(coordinates)
+        if partner is not None:
+            yield partner
+
+
+def _reviewed_hydrogen_discrepancy(
+    atom_cache: tuple[ContactResidueAtomCacheEntry, ...],
+) -> PreprocessingContactComputationIssue | None:
+    for entry in atom_cache:
+        for atom in entry.all_atoms:
+            for candidate in (atom, *_bonded_partners(atom)):
+                raw_element, _ = _read_attribute(candidate, "element")
+                element = (
+                    "" if raw_element is None else str(raw_element).strip().upper()
+                )
+                if element and _is_hydrogen(candidate) != (element == "H"):
+                    raw_name, _ = _read_attribute(candidate, "name")
+                    return PreprocessingContactComputationIssue(
+                        kind="contact_computation_error",
+                        field=f"residues[{entry.residue_index}]_atoms",
+                        message=(
+                            f"Retained hydrogen name filter disagrees with reviewed "
+                            f"element {element} for atom {raw_name}; "
+                            "contact results are withheld pending review."
+                        ),
+                    )
+    return None
 
 
 def _atom_distance_evaluation_count(

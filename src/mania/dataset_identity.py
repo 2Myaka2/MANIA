@@ -7,6 +7,7 @@ Stage 26.B; operational frame and window semantics belong to Stage 27.
 from __future__ import annotations
 
 import math
+from decimal import Context, Decimal, localcontext
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -75,6 +76,21 @@ class DatasetTrajectoryIdentity(BaseModel):
         return self.model_dump(mode="json")
 
 
+def validate_window_duration(start_ns: float, end_ns: float, length_ns: float) -> None:
+    """Use the decimal ns values used to construct physical window boundaries."""
+    values = tuple(Decimal(str(value)) for value in (start_ns, end_ns, length_ns))
+    start, end, length = values
+    # Cover all decimal places in the sum, independently of the caller's context.
+    precision = (
+        max(d.adjusted() for d in values)
+        - min(int(d.as_tuple().exponent) for d in values)
+        + 2
+    )
+    with localcontext(Context(prec=precision)):
+        if start + length > end:
+            raise ValueError("window_length_ns must not exceed the production duration")
+
+
 class DatasetTemporalParameters(BaseModel):
     """Requested physical values only; no frame or window calculations."""
 
@@ -110,8 +126,9 @@ class DatasetTemporalParameters(BaseModel):
             raise ValueError(
                 "production_end_ns must be greater than production_start_ns"
             )
-        if self.window_length_ns > self.production_end_ns - self.production_start_ns:
-            raise ValueError("window_length_ns must not exceed the production duration")
+        validate_window_duration(
+            self.production_start_ns, self.production_end_ns, self.window_length_ns
+        )
         return self
 
     def to_dict(self) -> dict[str, object]:

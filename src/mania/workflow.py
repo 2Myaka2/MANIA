@@ -12,10 +12,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from mania.canonical_reference import InputIdentity
 from mania.method_status import MethodStatus, RgEffectiveParameters
 from mania.output_paths import require_input_file, safe_absolute, validate_output_root
 from mania.preprocessing import run_execution as adapters
@@ -41,6 +42,17 @@ from mania.scientific_qualification import (
     warning_records,
 )
 
+if TYPE_CHECKING:
+    from mania.preprocessing.namd_runtime import FrameOnlyBindings
+
+
+_PUBLICATION_REASONS = {
+    "protein_contacts_perframe": "contact_perframe_write_failed",
+    "contact_edges": "contact_aggregate_write_failed",
+    "rg_timeseries": "rg_timeseries_write_failed",
+}
+_PUBLICATION_ERRORS = (OSError, RunPreflightError, KeyboardInterrupt)
+
 
 @dataclass(frozen=True)
 class RunResult:
@@ -56,16 +68,27 @@ class RunExecutionError(RuntimeError):
         self.result, self.exit_code = result, exit_code
 
 
+class RunMetadataPublicationError(RuntimeError):
+    """Result metadata could not be published, leaving an incomplete container."""
+
+    def __init__(self, path: str, detail: str, *, exit_code: int) -> None:
+        super().__init__(f"Could not publish result metadata {path!r}: {detail}")
+        self.exit_code = exit_code
+
+
 class _OwnedWriter:
-    def __init__(self, config: RunConfig) -> None:
+    def __init__(self, config: RunConfig, bound_inputs: tuple[Path, ...] = ()) -> None:
         from mania.run_config_io import _paths
 
         self.root = safe_absolute(config.output.root)
-        self.inputs = tuple(
-            p
-            for name in type(config).model_fields
-            if name != "output"
-            for p in _paths(getattr(config, name))
+        self.inputs = (
+            tuple(
+                p
+                for name in type(config).model_fields
+                if name != "output"
+                for p in _paths(getattr(config, name))
+            )
+            + bound_inputs
         )
         self.previous = set(
             validate_output_root(
@@ -109,25 +132,30 @@ class _OwnedWriter:
         path.parent.mkdir(parents=True, exist_ok=True)
         safe_absolute(path)
         data = require_input_file(source).read_bytes()
-        with tempfile.NamedTemporaryFile(
-            dir=path.parent, prefix=".mania-", delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(data)
+        temporary = None
         try:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent, prefix=".mania-", delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(data)
             safe_absolute(path)
             if path in self.previous or path in self.written:
                 os.replace(temporary, path)
             else:
                 os.link(temporary, path)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         self.written.add(path)
         self.states[path] = (path.stat(), hashlib.sha256(path.read_bytes()).hexdigest())
         return path
 
-    def remove_obsolete(self) -> None:
-        for path in self.previous - self.written:
+    def remove_obsolete(self, paths: set[Path] | None = None) -> None:
+        obsolete = self.previous - self.written
+        if paths is not None:
+            obsolete.intersection_update(paths)
+        for path in obsolete:
             safe_absolute(path)
             before, digest = self.states[path]
             current = path.stat()
@@ -144,6 +172,13 @@ class _OwnedWriter:
             ) or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise RunPreflightError("Owner changed an obsolete owned output")
             path.unlink()
+            self.previous.remove(path)
+
+
+def _completion_last(
+    artifacts: list[tuple[str, Path, str | None]],
+) -> list[tuple[str, Path, str | None]]:
+    return sorted(artifacts, key=lambda member: member[0] == "perframe_completion")
 
 
 def _json(path: Path, data: Any) -> None:
@@ -153,42 +188,33 @@ def _json(path: Path, data: Any) -> None:
     atomic_json(path, data)
 
 
-def _sampling(execution: adapters.InputExecution) -> Any:
+def _sampling(
+    execution: adapters.InputExecution, *, per_input: bool, time_aware: bool
+) -> Any:
     from mania.run_provenance import (
         ConditionSamplingProvenance,
-        EffectiveFrameSampling,
+        InputSamplingProvenance,
+        PhysicalInputSamplingProvenance,
         RequestedFrameSampling,
+        observed_sampling,
     )
 
     frames = execution.system.frames
-    observed = execution.observed_frames
-    effective = None
-    if observed:
-        # Exact uniformity only; no new scientific tolerance is introduced.
-        times = [time for _, time in observed]
-        differences = [
-            b - a
-            for a, b in zip(times, times[1:], strict=False)
-            if a is not None and b is not None
-        ]
-        available = len(differences) == len(observed) - 1 and len(observed) > 1
-        uniform = (
-            available
-            and differences[0] > 0
-            and all(d == differences[0] for d in differences)
-        )
-        effective = EffectiveFrameSampling(
-            execution.source_frame_count,
-            len(observed),
-            observed[0][0],
-            observed[-1][0],
-            times[0],
-            times[-1],
-            "uniform" if uniform else "non_uniform" if available else "unavailable",
-            differences[0] if uniform else None,
-        )
+    effective = observed_sampling(
+        execution.source_frame_count,
+        execution.observed_frames,
+        exact_times_ps=execution.exact_times_ps if time_aware else None,
+    )
+    condition = execution.values["execution_condition"]
+    if per_input:
+        identity = execution.system.identity(execution.values["project"])
+        if time_aware and execution.system.physical_time is not None:
+            return PhysicalInputSamplingProvenance(
+                identity, condition, execution.system.physical_time, effective
+            )
+        return InputSamplingProvenance(identity, condition, frames, effective)
     return ConditionSamplingProvenance(
-        execution.values["execution_condition"],
+        condition,
         RequestedFrameSampling(
             frames.start, frames.stop, frames.stride, frames.max_frames
         ),
@@ -211,6 +237,7 @@ def _provenance(
         PortableArtifactReference,
         RunProvenance,
         RunProvenanceIssue,
+        uses_time_aware_provenance,
     )
     from mania.software_identity import get_software_identity
 
@@ -265,6 +292,20 @@ def _provenance(
         from mania.run_provenance import ExploratoryRunProvenance
 
         model = ExploratoryRunProvenance
+        if config.schema_version == "mania.run_config.v2":
+            from mania.run_provenance import (
+                FrameOnlyRunProvenance,
+                TimeAwareRunProvenance,
+            )
+
+            model = (
+                TimeAwareRunProvenance
+                if uses_time_aware_provenance(config)
+                else FrameOnlyRunProvenance
+            )
+            extra["frame_evidence"] = tuple(
+                a for a in artifacts if a.role == "frame_evidence"
+            )
         extra["scientific_qualification"] = qualification
         issues += tuple(
             RunProvenanceIssue(
@@ -372,9 +413,12 @@ def _run(
     statuses = list(plan.methods)
     inputs: list[adapters.InputExecution] = []
     artifacts: list[ArtifactReference] = []
-    writer = _OwnedWriter(config)
+    writer = _OwnedWriter(config, getattr(plan, "_frame_only_source_paths", ()))
     exit_code = 0
     error: BaseException | None = None
+    failed_destinations: dict[
+        InputIdentity | str, dict[str, tuple[str, BaseException]]
+    ] = {}
 
     def notify(value: Any) -> None:
         if progress is not None:
@@ -416,8 +460,50 @@ def _run(
         )
         _json(staging / "run_plan.json", plan.to_dict())
 
-        def publish(role: str, path: Path, schema: str | None = None) -> None:
+        def publish_owned(
+            path: Path,
+            relative: str,
+            role: str,
+            identity: InputIdentity | str | None,
+        ) -> Path:
+            try:
+                return writer.publish(path, relative)
+            except _PUBLICATION_ERRORS as exc:
+                if identity is not None:
+                    failed_destinations.setdefault(identity, {})[relative] = (role, exc)
+                    raise
+                message = str(exc) or "interrupted"
+                if error is not None:
+                    first = str(error) or "interrupted"
+                    message += f". First execution failure: {first}"
+                if exit_code == 130 or isinstance(exc, KeyboardInterrupt):
+                    code = 130
+                else:
+                    code = 3 if isinstance(exc, RunPreflightError) else 4
+                raise RunMetadataPublicationError(
+                    relative, message, exit_code=code
+                ) from (error if error is not None else exc)
+
+        def publish(
+            role: str,
+            path: Path,
+            schema: str | None = None,
+            *,
+            identity: InputIdentity | str | None = None,
+        ) -> None:
             relative = path.relative_to(staging).as_posix()
+            if role == "perframe_completion":
+                archive = Path(relative).parent
+                if any(
+                    writer.root / a.path not in writer.written
+                    for a in plan.expected_artifacts
+                    if a.role != role and Path(a.path).is_relative_to(archive)
+                ):
+                    if error is not None:
+                        return
+                    raise RunPreflightError(
+                        "Per-frame completion requires published payloads"
+                    )
             if config.mode == "exploratory":
                 from mania.preprocessing.molecular_partner_metadata_io import (
                     read_strict_json,
@@ -456,7 +542,7 @@ def _run(
                         "A published artifact changed during execution"
                     )
                 return
-            target = writer.publish(path, relative)
+            target = publish_owned(path, relative, role, identity)
             digest = hashlib.sha256(target.read_bytes()).hexdigest()
             artifacts.append(
                 ArtifactReference(
@@ -464,9 +550,24 @@ def _run(
                 )
             )
 
-        publish("effective_config", config_path, "mania.run_config.v1")
-        publish("run_plan", staging / "run_plan.json", "mania.run_plan.v1")
+        from mania.preprocessing.perframe_observations import (
+            PERFRAME_COMPLETION_FILENAME,
+        )
+
+        publish("effective_config", config_path, config.schema_version)
+        publish("run_plan", staging / "run_plan.json", plan.schema_version)
+        # Retire the prior archive marker after metadata succeeds and before any
+        # covered payload can be replaced.
+        writer.remove_obsolete(
+            {
+                path
+                for path in writer.previous
+                if path.name == PERFRAME_COMPLETION_FILENAME
+                and path.parent.name == "observations"
+            }
+        )
         opened_runtimes: list[Any] = []
+        verified_sources: dict[tuple[Path, ...], FrameOnlyBindings] = {}
         try:
             notify({"event": "plan_ready", "plan": plan})
             for position, system in zip(
@@ -522,7 +623,29 @@ def _run(
                     notify(
                         {"stage": "load", "identity": position.input_identity.to_dict()}
                     )
-                    loaded = adapters.load_runtime(
+                    loader = adapters.load_runtime
+                    proof_key: tuple[Path, ...] | None = None
+                    if system.namd_input is not None:
+                        proof_key = (
+                            system.topology,
+                            system.trajectories[0],
+                            system.namd_input.derived_topology_path,
+                            system.namd_input.elements_path,
+                        )
+                        if system.verified_segments:
+                            from mania.run_config import VerifiedSegmentsTime
+
+                            time = system.namd_input.time
+                            assert isinstance(time, VerifiedSegmentsTime)
+                            proof_key += (time.lineage_path,)
+                        loader = partial(
+                            loader,
+                            verified_bindings=verified_sources.get(proof_key),
+                            excluded_paths=tuple(
+                                p for p in writer.inputs if p.is_file()
+                            ),
+                        )
+                    loaded = loader(
                         system,
                         partial(
                             notify,
@@ -535,6 +658,55 @@ def _run(
                     )
                     if loaded.runtime is not None:
                         opened_runtimes.append(loaded.runtime.runtime_object)
+                        if proof_key is not None:
+                            from mania.preprocessing.frame_evidence import FrameLedger
+
+                            bindings = loaded.runtime.frame_bindings
+                            if bindings is None:
+                                raise RunPreflightError(
+                                    "Derived input lacks verified bindings"
+                                )
+                            verified_sources[proof_key] = bindings
+                            verified_ledger = FrameLedger(
+                                system, config.project, bindings
+                            )
+                            planned_source = next(
+                                (
+                                    row
+                                    for row in (
+                                        *(plan.frame_only_inputs or ()),
+                                        *(plan.verified_segment_inputs or ()),
+                                    )
+                                    if row.input_identity == position.input_identity
+                                ),
+                                None,
+                            )
+                            if (
+                                planned_source is None
+                                or planned_source.available_frames
+                                != bindings.order.derived_frame_count
+                                or planned_source.selected_indexes
+                                != verified_ledger.indexes
+                                or (
+                                    system.verified_segments
+                                    and getattr(planned_source, "lineage_sha256", None)
+                                    != bindings.sources["lineage"].sha256
+                                )
+                            ):
+                                raise RunPreflightError(
+                                    "Derived input sampling changed after planning"
+                                )
+                            execution.values.update(
+                                frame_evidence=verified_ledger,
+                                selected_indexes=verified_ledger.indexes,
+                                verified_sources={
+                                    Path(s.path): s.sha256
+                                    for s in bindings.sources.values()
+                                },
+                            )
+                            execution.source_frame_count = (
+                                bindings.order.derived_frame_count
+                            )
                     adapters.prepare_sampling(execution, loaded)
                     notify({"event": "load_done", "identity": position.input_identity})
                 order = (
@@ -557,10 +729,28 @@ def _run(
                     "replay",
                     "qc",
                 )
+                pending_windows: tuple[int, MethodStatus] | None = None
                 for method in order:
                     index = next(i for i in indices if statuses[i].method_id == method)
                     status = statuses[index]
                     if status.status != "planned":
+                        continue
+                    ledger = execution.values.get("frame_evidence")
+                    if ledger is not None and ledger.withholds_contact_aggregate(
+                        method
+                    ):
+                        statuses[index] = status.model_copy(
+                            update={
+                                "status": "not_applicable",
+                                "reason_code": "requested_contact_observations_missing",
+                                "message": (
+                                    "Full-population output requires every requested "
+                                    "contact observation."
+                                ),
+                            }
+                        )
+                        execution.statuses = [statuses[i] for i in indices]
+                        notify({"event": "method_done", "method": statuses[index]})
                         continue
                     resolved_atomic = None
                     if method in ("rmsf", "sasa"):
@@ -647,7 +837,7 @@ def _run(
                             loaded,
                             options,
                             preprocessing,
-                            config.output.retain_perframe,
+                            config.output.retain_perframe or system.derived_input,
                             progress,
                         )
                     elif method == "typed_interactions":
@@ -712,33 +902,51 @@ def _run(
                         )
                     new = execution.artifacts[before:]
                     for role, path, schema in new:
-                        publish(role, path, schema)
+                        publish(role, path, schema, identity=position.input_identity)
                     method_state, method_reason = adapters.result_state(
                         execution, method
                     )
-                    statuses[index] = statuses[index].model_copy(
+                    message = "Retained API execution and serialization completed"
+                    if method_reason == "requested_contact_observations_missing":
+                        message = (
+                            "Retained resolved contacts. The full-population aggregate "
+                            "requires every requested observation."
+                        )
+                    if method in ("rmsf", "sasa") and status.request_origin == "preset":
+                        message = (
+                            "Full adds this applicable Core method "
+                            "after historical 0.2.0. "
+                            + message
+                        )
+                    final_status = statuses[index].model_copy(
                         update={
                             "status": method_state,
                             "reason_code": method_reason,
                             "artifact_roles": tuple(r for r, _, _ in new),
-                            "message": (
-                                "Full adds this applicable Core method "
-                                "after historical 0.2.0. "
-                                if method in ("rmsf", "sasa")
-                                and status.request_origin == "preset"
-                                else ""
-                            )
-                            + ("Retained API execution and serialization completed"),
+                            "message": message,
                         }
                     )
+                    if method == "physical_windows":
+                        # The saved windows are reopenable after their completion
+                        # evidence has been published alongside all requested layers.
+                        pending_windows = (index, final_status)
+                        continue
+                    statuses[index] = final_status
                     execution.statuses = [statuses[i] for i in indices]
                     notify({"event": "method_done", "method": statuses[index]})
                 if "physical_windows" in requested:
                     set_consumer("physical_windows", position.input_identity)
                     before = len(execution.artifacts)
                     adapters.retain_windows(execution, preprocessing)
-                    for role, path, schema in execution.artifacts[before:]:
-                        publish(role, path, schema)
+                    for role, path, schema in _completion_last(
+                        execution.artifacts[before:]
+                    ):
+                        publish(role, path, schema, identity=position.input_identity)
+                    if pending_windows is not None:
+                        index, final_status = pending_windows
+                        statuses[index] = final_status
+                        execution.statuses = [statuses[i] for i in indices]
+                        notify({"event": "method_done", "method": final_status})
             for index, status in enumerate(statuses):
                 if status.status != "planned":
                     continue
@@ -749,7 +957,7 @@ def _run(
                     config, status, inputs, staging, run_id=run_id
                 )
                 for role, path, schema in paths:
-                    publish(role, path, schema)
+                    publish(role, path, schema, identity=status.identity)
                 statuses[index] = status.model_copy(
                     update={
                         "status": "completed",
@@ -758,6 +966,9 @@ def _run(
                 )
                 notify({"event": "method_done", "method": statuses[index]})
             notify({"event": "publication_started"})
+            for execution in inputs:
+                if ledger := execution.values.get("frame_evidence"):
+                    ledger.bindings.assert_unchanged()
         except KeyboardInterrupt as exc:
             error, exit_code = exc, 130
         except RunPreflightError as exc:
@@ -771,35 +982,112 @@ def _run(
                 except Exception as exc:
                     if error is None:
                         error, exit_code = exc, 4
+        final_inputs = initial_inputs
+        if initial_inputs is not None:
+            try:
+                final_inputs = adapters.input_inventory(config, run_id)
+            except (OSError, ValueError) as exc:
+                # Preserve the last verified input inventory and record the failure.
+                if error is None:
+                    if config.schema_version != "mania.run_config.v2":
+                        raise
+                    error = RuntimeError(f"Final source verification failed: {exc}")
+                    exit_code = 4
         if error is not None:
             state = "cancelled" if exit_code == 130 else "failed"
+            # The generic aggregate and per-frame table are prerequisites for
+            # retaining the rest of the contact export on a publication failure.
+            aggregates = {
+                "contact_edges",
+                "protein_contact_edges",
+                "edge_semantics",
+            }
+            staged_contact_failures: dict[InputIdentity | str, str] = {}
+            published_paths = {a.path for a in artifacts}
+            for execution in inputs:
+                identity = execution.system.identity(config.project)
+                failures = failed_destinations.get(identity, {})
+                withheld: set[str] = set()
+                if execution.system.derived_input:
+                    failed_roles = {role for role, _ in failures.values()}
+                    for role, dependent_roles in (
+                        (
+                            "protein_contacts_perframe",
+                            aggregates | {"protein_contacts_perframe"},
+                        ),
+                        ("contact_edges", aggregates),
+                    ):
+                        reason = _PUBLICATION_REASONS[role]
+                        if execution.values.get(reason):
+                            staged_contact_failures[identity] = reason
+                            withheld = dependent_roles
+                            break
+                        if role in failed_roles:
+                            withheld = dependent_roles
+                            break
+                for role, path, schema in _completion_last(execution.artifacts):
+                    relative = path.relative_to(staging).as_posix()
+                    if (
+                        role in withheld
+                        or relative in published_paths
+                        or relative in failures
+                        or not path.is_file()
+                    ):
+                        continue
+                    try:
+                        publish(role, path, schema, identity=identity)
+                    except _PUBLICATION_ERRORS:
+                        # The publication helper records failures during recovery
+                        # as well. Keep the original exception as the cause.
+                        if relative not in failed_destinations.get(identity, {}):
+                            raise
             for index, status in enumerate(statuses):
                 if status.status in ("planned", "running"):
+                    reason = "cancelled" if exit_code == 130 else "execution_failed"
+                    message = str(error) or state
+                    if status.status == "running":
+                        failures = failed_destinations.get(status.identity, {})
+                        if failures:
+                            first_role, _ = next(iter(failures.values()))
+                            reason = _PUBLICATION_REASONS.get(
+                                first_role, "artifact_publication_failed"
+                            )
+                        reason = staged_contact_failures.get(status.identity, reason)
+                        for relative, (_, write_error) in failures.items():
+                            message += f". Could not publish {relative!r}"
+                            if write_error is not error:
+                                message += f" ({str(write_error) or 'interrupted'})"
                     statuses[index] = status.model_copy(
                         update={
                             "status": state,
-                            "reason_code": "cancelled"
-                            if exit_code == 130
-                            else "execution_failed",
+                            "reason_code": reason,
+                            "message": message,
+                        }
+                    )
+            if config.schema_version == "mania.run_config.v2" and not any(
+                s.status == state for s in statuses
+            ):
+                # A source change or interruption can also occur during finalization.
+                last = next(
+                    (
+                        i
+                        for i in reversed(range(len(statuses)))
+                        if statuses[i].status == "completed"
+                    ),
+                    None,
+                )
+                if last is not None:
+                    statuses[last] = statuses[last].model_copy(
+                        update={
+                            "status": state,
+                            "reason_code": "finalization_" + state,
                             "message": str(error) or state,
                         }
                     )
-            # Publish only actual regular partial artifacts, never fabricate a
-            # completion marker or complete the failing method by file presence.
-            for execution in inputs:
-                for role, path, schema in execution.artifacts:
-                    if path.is_file() and path.relative_to(staging).as_posix() not in {
-                        a.path for a in artifacts
-                    }:
-                        publish(role, path, schema)
         ended = datetime.now(UTC)
-        final_inputs = (
-            adapters.input_inventory(config, run_id)
-            if initial_inputs is not None
-            else None
-        )
         if (
-            initial_inputs is not None
+            error is None
+            and initial_inputs is not None
             and final_inputs is not None
             and final_inputs.artifacts != initial_inputs.artifacts
         ):
@@ -821,7 +1109,7 @@ def _run(
                         "message": str(error),
                     }
                 )
-        if changed_upstreams():
+        if error is None and changed_upstreams():
             exit_code = 4
             error = RuntimeError("Bound upstream changed during execution")
             last = next(
@@ -844,6 +1132,19 @@ def _run(
         for execution in inputs:
             identity = execution.system.identity(config.project)
             execution.statuses = [s for s in states if s.identity == identity]
+            if ledger := execution.values.get("frame_evidence"):
+                record = ledger.record(execution.statuses)
+                directory = next(
+                    p.directory
+                    for p in plan.path_identity_map
+                    if p.input_identity == identity
+                )
+                evidence_path = (
+                    staging / directory / "preprocessing/frame_evidence.json"
+                )
+                _json(evidence_path, record.model_dump(mode="json"))
+                publish("frame_evidence", evidence_path, record.schema_version)
+                execution.observed_frames = list(record.observed_samples)
         run_state = overall_status(states)
         if run_state == "pending_review":
             exit_code = 5
@@ -878,12 +1179,20 @@ def _run(
         conditions = tuple(
             dict.fromkeys(e.values["execution_condition"] for e in inputs)
         )
-        samples = tuple(_sampling(e) for e in inputs)
-        # The retained passport has unique condition keys. Per-input source
-        # passports carry repeated labels without conflating their populations.
-        unique_sampling = tuple(
-            s for s in samples if sum(x.condition == s.condition for x in samples) == 1
+        per_input = config.schema_version == "mania.run_config.v2"
+        from mania.run_provenance import uses_time_aware_provenance
+
+        time_aware = uses_time_aware_provenance(config)
+        samples = tuple(
+            _sampling(e, per_input=per_input, time_aware=time_aware) for e in inputs
         )
+        if not per_input:
+            # The historical passports only support unique condition labels.
+            samples = tuple(
+                s
+                for s in samples
+                if sum(x.condition == s.condition for x in samples) == 1
+            )
         provenance = _provenance(
             config,
             run_id,
@@ -891,7 +1200,7 @@ def _run(
             ended,
             states,
             tuple(artifacts),
-            unique_sampling,
+            samples,
             conditions,
             qualification,
         )
@@ -908,7 +1217,18 @@ def _run(
         )
 
         count = sum(len(e.observed_frames) for e in inputs)
+        frame_fields = (
+            {
+                "frame_evidence": tuple(
+                    a for a in artifacts if a.role == "frame_evidence"
+                )
+            }
+            if config.schema_version == "mania.run_config.v2"
+            else {}
+        )
         runtime = build_runtime_metadata(
+            **frame_fields,
+            verified_segments=config.has_verified_segments,
             run_id=run_id,
             workflow="mania.run",
             scope="analysis",
@@ -943,7 +1263,16 @@ def _run(
             if config.mode == "exploratory"
             else {}
         )
+        if config.schema_version == "mania.run_config.v2":
+            from mania.run_summary import FrameOnlyRunSummary, VerifiedRunSummary
+
+            summary_model = (
+                VerifiedRunSummary
+                if config.has_verified_segments
+                else FrameOnlyRunSummary
+            )
         summary = summary_model(
+            **frame_fields,
             **summary_extra,
             project=config.project,
             mode=config.mode,
@@ -994,11 +1323,13 @@ def _run(
                 inventory, artifacts=(*final_inputs.artifacts, *inventory.artifacts)
             )
         _json(staging / "provenance/artifact_inventory.json", inventory.to_dict())
-        writer.publish(
+        publish_owned(
             staging / "provenance/artifact_inventory.json",
             "provenance/artifact_inventory.json",
+            "artifact_inventory",
+            None,
         )
-        writer.publish(staging / "summary.json", "summary.json")
+        publish_owned(staging / "summary.json", "summary.json", "run_summary", None)
         writer.remove_obsolete()
         result = RunResult(plan, summary, writer.root, tuple(inputs))
     try:
@@ -1011,9 +1342,10 @@ def _run(
     except Exception as exc:
         raise RunExecutionError(str(exc), result, 4) from exc
     if exit_code:
-        raise RunExecutionError(
+        failure = RunExecutionError(
             str(error) if error is not None else "QC review remains pending",
             result,
             exit_code,
         )
+        raise failure from error
     return result

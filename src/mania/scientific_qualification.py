@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from pydantic import BeforeValidator, model_validator
 
@@ -19,6 +19,10 @@ from mania.canonical_reference import InputIdentity
 from mania.input_binding import FileEvidence, portable_path
 from mania.method_status import MethodID, MethodState
 from mania.run_config import RunModel, Text, _ordered
+
+if TYPE_CHECKING:
+    from mania.run_provenance import RunProvenance
+    from mania.run_summary import FrameOnlyRunSummary
 
 SCIENCE_WARNING: Literal["SCIENTIFIC_VALIDATION_NOT_PERFORMED"] = (
     "SCIENTIFIC_VALIDATION_NOT_PERFORMED"
@@ -268,6 +272,7 @@ def consume_provenance(
     """Default refusal; exploratory opt-in still requires full source read-back."""
     from mania.result_readers import read_run_summary, validate_run_artifacts
     from mania.run_provenance_io import read_run_provenance
+    from mania.run_summary import FrameOnlyRunSummary
 
     provenance = read_run_provenance(path)
     qualification = getattr(provenance, "scientific_qualification", None)
@@ -298,6 +303,11 @@ def consume_provenance(
             )
         if identity not in tuple(p.input_identity for p in header.path_identity_map):
             raise ValueError("Upstream header source identity differs")
+        if isinstance(header, FrameOnlyRunSummary):
+            if header.frame_evidence != getattr(provenance, "frame_evidence", None):
+                raise ValueError("Upstream frame evidence header differs")
+            if artifact is not None:
+                _frame_artifact_pbc(provenance, header, root, artifact, identity)
         return
     active = _READING.get()
     if root in active:
@@ -313,14 +323,21 @@ def consume_provenance(
     inherited = False
     if qualification is not None:
         if artifact is not None:
-            scopes = [
-                a for a in qualification.artifact_scopes if root / a.path == artifact
-            ]
-            if len(scopes) != 1 or identity not in scopes[0].source_identities:
-                raise ValueError(
-                    "Consumed artifact lacks its exact source qualification"
+            if isinstance(summary, FrameOnlyRunSummary):
+                inherited = _frame_artifact_pbc(
+                    provenance, summary, root, artifact, identity
                 )
-            inherited = scopes[0].inherited_pbc_unverified
+            else:
+                scopes = [
+                    a
+                    for a in qualification.artifact_scopes
+                    if root / a.path == artifact
+                ]
+                if len(scopes) != 1 or identity not in scopes[0].source_identities:
+                    raise ValueError(
+                        "Consumed artifact lacks its exact source qualification"
+                    )
+                inherited = scopes[0].inherited_pbc_unverified
         else:
             inherited = any(
                 m.inherited_pbc_unverified
@@ -346,6 +363,43 @@ def consume_provenance(
         entry.direct |= direct
         if current.consumer is not None:
             entry.consumers.add(current.consumer)
+
+
+def _frame_artifact_pbc(
+    provenance: RunProvenance,
+    summary: FrameOnlyRunSummary,
+    root: Path,
+    artifact: Path,
+    identity: InputIdentity,
+) -> bool:
+    qualification = summary.scientific_qualification
+    if any(root / ref.path == artifact for ref in summary.frame_evidence):
+        position = next(
+            p for p in summary.path_identity_map if p.input_identity == identity
+        )
+        if artifact != root / position.directory / "preprocessing/frame_evidence.json":
+            raise ValueError("Frame evidence belongs to a different source")
+        source = next(
+            s for s in qualification.source_scopes if s.input_identity == identity
+        )
+        return source.pbc_mode == "unverified" or source.inherited_pbc_unverified
+    scopes = [a for a in qualification.artifact_scopes if root / a.path == artifact]
+    if (
+        len(scopes) != 1
+        or identity not in scopes[0].source_identities
+        or not any(
+            (s.method_id, s.identity, s.execution_status)
+            == (scopes[0].producer_method, scopes[0].producer_identity, "completed")
+            for s in qualification.method_scopes
+        )
+        or not any(
+            root / ref.path == artifact for ref in provenance.artifact_references
+        )
+    ):
+        raise ValueError(
+            "Frame-only artifact lacks its exact completed source qualification"
+        )
+    return scopes[0].inherited_pbc_unverified
 
 
 def consume_run_path(

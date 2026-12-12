@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
@@ -240,6 +241,7 @@ def measure_rmsd(
     reference_source: int | AuthorityBinding,
     sampling_kind: Literal["frame", "physical"],
     authority: tuple[AuthorityBinding, ...],
+    frame_progress: Callable[[RMSDRow, BaseException | None], None] | None = None,
 ) -> RMSDMeasurement:
     """Measure explicit matched sets; input row rmsd_A is a placeholder of 0.0."""
     _roster(fit_selection, 3)
@@ -269,9 +271,14 @@ def measure_rmsd(
         if c.fit_atoms != fit_selection or c.evaluation_atoms != evaluation_selection:
             raise ValueError("Changed ordered fit/evaluation correspondence")
 
-    matched(ref)
-    rf = coordinates_float64(ref.fit, len(fit_selection))
-    reval = _evaluation_coordinates(ref.evaluation, len(evaluation_selection))
+    try:
+        matched(ref)
+        rf = coordinates_float64(ref.fit, len(fit_selection))
+        reval = _evaluation_coordinates(ref.evaluation, len(evaluation_selection))
+    except (Exception, KeyboardInterrupt) as exc:
+        if frame_progress is not None and kind == "first_selected":
+            frame_progress(first.row, exc)
+        raise
     coordinate_digest = hashlib.sha256(
         rf.astype("<f8", copy=False).tobytes(order="C")
         + reval.astype("<f8", copy=False).tobytes(order="C")
@@ -288,11 +295,19 @@ def measure_rmsd(
                 raise ValueError(
                     "Resolved frame requires coordinates and zero placeholder"
                 )
-            matched(f.coordinates)
-            value = fit_evaluation_rmsd(
-                f.coordinates.fit, rf, f.coordinates.evaluation, reval
-            )
-            rows.append(RMSDRow.model_validate({**f.row.model_dump(), "rmsd_A": value}))
+            try:
+                matched(f.coordinates)
+                value = fit_evaluation_rmsd(
+                    f.coordinates.fit, rf, f.coordinates.evaluation, reval
+                )
+                row = RMSDRow.model_validate({**f.row.model_dump(), "rmsd_A": value})
+            except (Exception, KeyboardInterrupt) as exc:
+                if frame_progress is not None:
+                    frame_progress(f.row, exc)
+                raise
+            rows.append(row)
+            if frame_progress is not None:
+                frame_progress(row, None)
     return RMSDMeasurement(
         schema_version="mania.rmsd.v1",
         kind="mania_rmsd_measurement",

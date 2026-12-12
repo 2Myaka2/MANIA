@@ -132,6 +132,22 @@ class NAMDAuthority(RunModel):
     time_path: LocalPath
 
 
+class FrameOnlyTime(RunModel):
+    kind: Literal["frame_only"]
+    declaration: Text
+
+
+class VerifiedSegmentsTime(RunModel):
+    kind: Literal["verified_segments"]
+    lineage_path: LocalPath
+
+
+class NAMDDerivedInput(RunModel):
+    derived_topology_path: LocalPath
+    elements_path: LocalPath
+    time: Annotated[FrameOnlyTime | VerifiedSegmentsTime, Field(discriminator="kind")]
+
+
 class Output(RunModel):
     root: LocalPath
     overwrite: bool = False
@@ -372,12 +388,31 @@ class System(RunModel):
     annotations_path: LocalPath | None = None
     partners_path: LocalPath | None = None
     namd_authority: NAMDAuthority | None = None
+    namd_input: NAMDDerivedInput | None = None
     input_binding_path: LocalPath | None = None
     fasta_path: LocalPath | None = None
     method_overrides: Methods | None = None
 
     @model_validator(mode="after")
     def _requests(self) -> Self:
+        if "namd_input" in self.model_fields_set:
+            if self.namd_input is None or self.engine != "namd":
+                raise ValueError("namd_input requires an explicit derived NAMD policy")
+            if "namd_authority" in self.model_fields_set or (
+                self.frame_only and "physical_time" in self.model_fields_set
+            ):
+                raise ValueError(
+                    f"{self.namd_input.time.kind} conflicts with the supplied "
+                    "native authority or selector"
+                )
+            if (
+                self.topology.suffix.lower() != ".psf"
+                or len(self.trajectories) != 1
+                or self.trajectories[0].suffix.lower() != ".dcd"
+            ):
+                raise ValueError(
+                    "A derived NAMD policy requires one derivative PSF and one DCD"
+                )
         if self.physical_time is not None and "frames" in self.model_fields_set:
             raise ValueError("Explicit frame and physical-time selectors conflict")
         if len(set(self.trajectories)) != len(self.trajectories):
@@ -389,6 +424,29 @@ class System(RunModel):
         if self.engine == "gromacs" and self.namd_authority is not None:
             raise ValueError("NAMD authority conflicts with engine")
         return self
+
+    @model_serializer(mode="wrap")
+    def _wire_input(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        payload = cast(dict[str, object], handler(self))
+        if self.namd_input is None:
+            payload.pop("namd_input", None)
+        return payload
+
+    @property
+    def derived_input(self) -> bool:
+        return self.namd_input is not None
+
+    @property
+    def frame_only(self) -> bool:
+        return self.namd_input is not None and isinstance(
+            self.namd_input.time, FrameOnlyTime
+        )
+
+    @property
+    def verified_segments(self) -> bool:
+        return self.namd_input is not None and isinstance(
+            self.namd_input.time, VerifiedSegmentsTime
+        )
 
     def identity(self, project: str) -> InputIdentity:
         return InputIdentity(
@@ -456,7 +514,7 @@ class RunConfig(RunModel):
     """Strict public config; no execution or implicit scientific activation."""
 
     _config_path: Path | None = PrivateAttr(default=None)
-    schema_version: Literal["mania.run_config.v1"]
+    schema_version: Literal["mania.run_config.v1", "mania.run_config.v2"]
     project: Text
     mode: Literal["basic", "custom", "full", "exploratory"] = "basic"
     systems: Annotated[
@@ -468,6 +526,40 @@ class RunConfig(RunModel):
     comparisons: Annotated[tuple[Comparison, ...], BeforeValidator(_ordered)] = ()
     replica_groups: Annotated[tuple[ReplicaGroup, ...], BeforeValidator(_ordered)] = ()
     reproducibility: Reproducibility = Field(default_factory=Reproducibility)
+
+    @property
+    def has_verified_segments(self) -> bool:
+        return any(system.verified_segments for system in self.systems)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _schema_contract(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
+        schema = value.get("schema_version")
+        if schema not in ("mania.run_config.v1", "mania.run_config.v2"):
+            raise ValueError(
+                "An explicit supported run configuration schema is required"
+            )
+        systems = value.get("systems")
+        if not isinstance(systems, (tuple, list)):
+            return value  # The shared system container validator reports this error.
+        supplied = any(
+            "namd_input" in s
+            if isinstance(s, dict)
+            else isinstance(s, System) and "namd_input" in s.model_fields_set
+            for s in systems
+        )
+        if schema == "mania.run_config.v1" and supplied:
+            raise ValueError("namd_input requires mania.run_config.v2")
+        if schema == "mania.run_config.v2":
+            if not supplied:
+                raise ValueError("mania.run_config.v2 requires a derived namd_input")
+            if value.get("mode") != "exploratory":
+                raise ValueError(
+                    "A derived NAMD policy requires explicit exploratory mode"
+                )
+        return value
 
     @model_validator(mode="after")
     def _identities(self) -> Self:
@@ -496,22 +588,14 @@ class RunConfig(RunModel):
             )
             # Source-bound QC/replay and group serialization do not open coordinates.
             coordinates = any(
-                value is not None
-                and value.enabled
-                and name
-                not in (
-                    "qc",
-                    "replay",
-                    "comparison",
-                    "replica_aggregation",
-                    "profile_outputs",
-                )
+                value is not None and value.enabled and requires_coordinates(name)
                 for name, value in merged.items()
             )
             if (
                 system.engine == "namd"
                 and coordinates
                 and system.namd_authority is None
+                and not system.derived_input
             ):
                 raise RunPreflightError(
                     "NAMD requires element/time authority and one bound DCD"
@@ -550,12 +634,23 @@ def load_run_config(path: str | Path) -> RunConfig:
 METHOD_IDS = tuple(Methods.model_fields)
 
 
-def merge_methods(config: RunConfig, system: System) -> dict[str, Method]:
-    """Merge only declared fields; defaults come from the existing typed models."""
+def requires_coordinates(method: str) -> bool:
+    """Source-bound replay, QC and group consumers use supplied artifacts."""
+    return method not in (
+        "qc",
+        "replay",
+        "comparison",
+        "replica_aggregation",
+        "profile_outputs",
+    )
+
+
+def preset_methods(mode: str) -> dict[str, Method]:
+    """Return the per-input options shared by planning and input inspection."""
     result: dict[str, Method] = {}
-    if config.mode in ("basic", "full", "exploratory"):
+    if mode in ("basic", "full", "exploratory"):
         result.update(contacts=Contacts(), static_rin=Method())
-    if config.mode == "full":
+    if mode == "full":
         result.update(
             rmsf=RMSF(),
             sasa=SASA(),
@@ -569,6 +664,12 @@ def merge_methods(config: RunConfig, system: System) -> dict[str, Method]:
             lipid_contacts=Method(),
             glycan_contacts=Method(),
         )
+    return result
+
+
+def merge_methods(config: RunConfig, system: System) -> dict[str, Method]:
+    """Merge only declared fields over the retained preset."""
+    result = preset_methods(config.mode)
     for options in (config.methods, system.method_overrides):
         if options is None:
             continue

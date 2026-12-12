@@ -26,6 +26,7 @@ PreprocessingFrameSamplingOptions: TypeAlias = (
 
 _RG_METHOD_NAME = "radius_of_" + "gyration"
 _RG_METHOD_FIELD = f"runtime_object.atoms.{_RG_METHOD_NAME}"
+_DEFAULT_RG_UNIT = "angstrom"
 _TRAJECTORY_NAME = "trajectory"
 _TRAJECTORY_FIELD = f"runtime_object.{_TRAJECTORY_NAME}"
 
@@ -313,16 +314,24 @@ class PreprocessingManifestRgResult:
 def compute_condition_rg(
     condition_result: PreprocessingConditionLoadResult,
     *,
-    rg_unit: str = "angstrom",
+    rg_unit: str = _DEFAULT_RG_UNIT,
     frame_sampling: PreprocessingFrameSamplingOptions | None = None,
     atom_group: object | None = None,
+    resolved_frames: Iterable[tuple[int, object]] | None = None,
+    resolved_time_available: bool = False,
+    frame_result_observer: Callable[[PreprocessingRgFrameResult], None] | None = None,
 ) -> PreprocessingConditionRgResult:
-    """Compute per-frame Rg from one already loaded condition runtime."""
+    """Compute per-frame Rg, optionally on already resolved frame samples."""
+    if resolved_frames is not None and frame_sampling is not None:
+        raise ValueError("Resolved frame-only samples cannot be sampled again")
     selected_frame_sampling = _frame_sampling_options(frame_sampling)
     runtime = condition_result.runtime
     runtime_type = runtime.runtime_type if runtime is not None else None
-    frame_time_ps = _normalized_frame_time(
-        condition_result.runtime_input.frame_time_ps
+    frame_only = resolved_frames is not None and not resolved_time_available
+    frame_time_ps = (
+        None if resolved_frames is not None else _normalized_frame_time(
+            condition_result.runtime_input.frame_time_ps
+        )
     )
 
     if condition_result.status == "loaded" and runtime is None:
@@ -431,7 +440,8 @@ def compute_condition_rg(
     condition_issues: list[PreprocessingRgComputationIssue] = []
     try:
         trajectory_iterator = iter(
-            trajectory_frame_sampling.iter_sampled_trajectory_frames(
+            resolved_frames if resolved_frames is not None
+            else trajectory_frame_sampling.iter_sampled_trajectory_frames(
                 cast(Iterable[object], trajectory),
                 selected_frame_sampling,
             )
@@ -458,16 +468,18 @@ def compute_condition_rg(
                 )
                 break
 
-            frame_results.append(
-                _compute_frame_rg(
-                    condition_name=condition_result.condition_name,
-                    frame_index=frame_index,
-                    timestep=timestep,
-                    frame_time_ps=frame_time_ps,
-                    rg_unit=rg_unit,
-                    rg_method=rg_callable,
-                )
+            frame_result = _compute_frame_rg(
+                condition_name=condition_result.condition_name,
+                frame_index=frame_index,
+                timestep=timestep,
+                frame_time_ps=frame_time_ps,
+                frame_only=frame_only,
+                rg_unit=rg_unit,
+                rg_method=rg_callable,
             )
+            frame_results.append(frame_result)
+            if frame_result_observer is not None:
+                frame_result_observer(frame_result)
 
     if not frame_results and not condition_issues:
         condition_issues.append(
@@ -500,7 +512,7 @@ def compute_condition_rg(
 def _aggregate_manifest_rg(
     manifest_result: PreprocessingManifestLoadResult,
     *,
-    rg_unit: str = "angstrom",
+    rg_unit: str = _DEFAULT_RG_UNIT,
     frame_sampling: PreprocessingFrameSamplingOptions | None = None,
 ) -> PreprocessingManifestRgResult:
     """Compose condition Rg results across one manifest load result."""
@@ -586,10 +598,11 @@ def _compute_frame_rg(
     frame_index: int,
     timestep: object,
     frame_time_ps: float | None,
+    frame_only: bool = False,
     rg_unit: str,
     rg_method: Callable[[], object],
 ) -> PreprocessingRgFrameResult:
-    time_ps, time_issue = _frame_time(
+    time_ps, time_issue = (None, None) if frame_only else _frame_time(
         condition_name,
         frame_index,
         timestep,

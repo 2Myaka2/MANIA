@@ -9,8 +9,9 @@ import math
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 
 from pydantic import Field, model_validator
 
@@ -24,6 +25,9 @@ from mania.canonical_reference import (
     _StrictModel,
 )
 from mania.canonical_residue_mapping import ResidueMappingTable
+
+if TYPE_CHECKING:
+    from mania.run_config import System
 
 STATIC_RIN_COMPARISON_COLUMNS = (
     "comparison_id",
@@ -1061,25 +1065,36 @@ def _matching_models() -> tuple[type[_ExplicitMatching], type[_ExplicitNodeKey]]
 
 
 def _bound_member_file(
-    root: Path, binding: AuthorityBinding, identity: InputIdentity, role: str
+    root: Path,
+    binding: AuthorityBinding,
+    identity: InputIdentity,
+    role: str,
+    *,
+    excluded_paths: tuple[Path, ...] = (),
 ) -> Path:
     from mania.artifact_inventory_io import stream_file_sha256
     from mania.input_binding import portable_path
-    from mania.output_paths import require_input_file
+    from mania.output_paths import require_bounded_authority_file, require_input_file
 
     portable_path(binding.path)
     if binding.role != role or binding.source_identity != identity:
         raise StaticRinMatchingError("Incorrect matching source role/identity")
     path = require_input_file(root / binding.path)
+    if excluded_paths:
+        require_bounded_authority_file(path, excluded_paths)
     if not path.is_relative_to(root) or stream_file_sha256(path) != binding.sha256:
         raise StaticRinMatchingError("Changed or escaping matching authority")
     return path
 
 
 def _read_scientific_source(
-    root: Path, member: _ExplicitMember, *, verify_values: bool
+    root: Path,
+    member: _ExplicitMember,
+    *,
+    verify_values: bool,
+    excluded_paths: tuple[Path, ...],
 ) -> tuple[_CentralityArtifact, Any, tuple[object, ...]]:
-    """Prove protocol/population using existing bound v1 input/config passports.
+    """Prove protocol/population using bound input/config passports.
 
     The binding contains the actual RIN inputs, graph, centrality, effective
     config and run provenance. No new 'compatible' flag or scientific schema.
@@ -1093,7 +1108,13 @@ def _read_scientific_source(
     from mania.run_config_io import read_bound_run_config
     from mania.run_provenance_io import read_run_provenance
 
-    path = _bound_member_file(root, member.science, member.identity, "input_binding")
+    path = _bound_member_file(
+        root,
+        member.science,
+        member.identity,
+        "input_binding",
+        excluded_paths=excluded_paths,
+    )
     if verify_values:
         binding = read_input_binding(path, root=root)
     else:
@@ -1127,6 +1148,15 @@ def _read_scientific_source(
         raise StaticRinMatchingError(
             "Bound scientific source lacks RIN/config/population evidence"
         )
+    if excluded_paths:
+        from mania.output_paths import require_bounded_authority_file
+
+        for role in sorted((required | {"frame_evidence", "reference"}) & files.keys()):
+            require_bounded_authority_file(root / files[role].path, excluded_paths)
+        for candidate in (root / files["run_provenance"].path).parents:
+            header = candidate / "summary.json"
+            if header.is_file():
+                require_bounded_authority_file(header, excluded_paths)
     centrality = files["centrality"]
     if (centrality.path, centrality.sha256) != (
         member.centrality.path,
@@ -1152,11 +1182,12 @@ def _read_scientific_source(
         raise StaticRinMatchingError(
             "Source is not the approved protein contact/RIN protocol"
         )
-    provenance = read_run_provenance(files["run_provenance"].verify(root))
+    provenance_path = files["run_provenance"].verify(root)
+    provenance = read_run_provenance(provenance_path)
     from mania.scientific_qualification import consume_provenance
 
     consume_provenance(
-        files["run_provenance"].verify(root),
+        provenance_path,
         member.identity,
         artifact=files["centrality"].verify(root),
         verify_science=verify_values,
@@ -1178,13 +1209,44 @@ def _read_scientific_source(
                 "Source centrality requires exact retained ordered columns"
             )
     artifact = _load_centrality_artifact(root / member.centrality.path)
-    sampling = [
-        s for s in provenance.sampling_by_condition if s.condition == artifact.condition
-    ]
-    if len(sampling) != 1 or sampling[0].effective is None:
-        raise StaticRinMatchingError("RIN sampling population is not established")
-    effective = sampling[0].effective
-    count = effective.sampled_frame_count
+    population: object
+    if system.derived_input:
+        bound_population = _bound_static_frame_population(
+            files,
+            root,
+            member.identity,
+            system,
+            config.project,
+            verify_values=verify_values,
+            excluded_paths=excluded_paths,
+        )
+        count = len(bound_population)
+        axis = "verified_segments" if system.verified_segments else "frame_only"
+        population = bound_population
+    else:
+        if "frame_evidence" in files:
+            raise StaticRinMatchingError(
+                "Frame evidence contradicts the source time axis"
+            )
+        if provenance.schema_version == "mania.run_provenance.v0.4":
+            sampling = [
+                s
+                for s in provenance.sampling_by_condition
+                if getattr(s, "input_identity", None) == member.identity
+                and s.condition == artifact.condition
+            ]
+        else:
+            sampling = [
+                s
+                for s in provenance.sampling_by_condition
+                if s.condition == artifact.condition
+            ]
+        if len(sampling) != 1 or sampling[0].effective is None:
+            raise StaticRinMatchingError("RIN sampling population is not established")
+        effective = sampling[0].effective
+        count = effective.sampled_frame_count
+        axis = "physical" if system.physical_time is not None else "legacy_frame"
+        population = effective.to_dict()
     if count < 1:
         raise StaticRinMatchingError("RIN source has no sampled population")
     from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
@@ -1240,6 +1302,7 @@ def _read_scientific_source(
     # Engine/labels/IDs are source identity, not a metric-equivalence veto.
     # Actual protocol/weights/units, selected request and denominator are equal.
     signature = (
+        axis,
         contacts.model_dump_json(),
         options["static_rin"].model_dump_json(),
         request.model_dump_json()
@@ -1247,23 +1310,167 @@ def _read_scientific_source(
         else json.dumps(
             request.model_dump(mode="json", exclude={"windows"}), sort_keys=True
         ),
-        effective.to_dict(),
+        population,
         semantics,
     )
     return artifact, files, signature
 
 
+def _bound_static_frame_population(
+    files: dict[str, Any],
+    root: Path,
+    identity: InputIdentity,
+    system: System,
+    project: str,
+    *,
+    verify_values: bool,
+    excluded_paths: tuple[Path, ...],
+) -> tuple[int, ...] | tuple[Decimal, ...]:
+    from mania.preprocessing.frame_evidence import (
+        FrameEvidence,
+        VerifiedFileFrame,
+        VerifiedFrameEvidence,
+        _resolve_derived_selection,
+        _verified_frames,
+    )
+    from mania.result_readers import read_closed_model, read_run_summary
+    from mania.run_summary import FrameOnlyRunSummary, VerifiedRunSummary
+
+    evidence = files.get("frame_evidence")
+    if evidence is None:
+        raise StaticRinMatchingError("Derived static RIN requires bound frame evidence")
+    evidence_path = evidence.verify(root)
+    provenance_path = files["run_provenance"].verify(root)
+    for candidate in provenance_path.parents:
+        if (candidate / "summary.json").is_file():
+            summary = read_run_summary(candidate)
+            if candidate / summary.provenance_path == provenance_path:
+                break
+    else:
+        raise StaticRinMatchingError("Derived RIN requires its complete result root")
+    verified = system.verified_segments
+    if not isinstance(summary, FrameOnlyRunSummary) or (
+        verified and not isinstance(summary, VerifiedRunSummary)
+    ):
+        raise StaticRinMatchingError(
+            "Derived RIN requires its matching frame-bound source summary"
+        )
+    position = next(
+        (p for p in summary.path_identity_map if p.input_identity == identity), None
+    )
+    if position is None:
+        raise StaticRinMatchingError(
+            "Static RIN source is absent from the source summary"
+        )
+    relative = position.directory + "/preprocessing/frame_evidence.json"
+    model = VerifiedFrameEvidence if verified else FrameEvidence
+    schema = "mania.frame_evidence.v2" if verified else "mania.frame_evidence.v1"
+    if not any(
+        ref.path == relative
+        and candidate / ref.path == evidence_path
+        and ref.sha256 == evidence.sha256
+        and ref.schema_version == schema
+        for ref in summary.frame_evidence
+    ):
+        raise StaticRinMatchingError(
+            "Static RIN does not bind its exact owned frame evidence"
+        )
+    record: FrameEvidence | VerifiedFrameEvidence = read_closed_model(
+        evidence_path, model
+    )
+    if record.identity != identity or "static_rin" not in record.layers:
+        raise StaticRinMatchingError(
+            "Static RIN frame evidence source or layer differs"
+        )
+    try:
+        indexes = record.complete_indexes("static_rin")
+    except ValueError as exc:
+        raise StaticRinMatchingError(
+            "Static RIN source observation population is incomplete"
+        ) from exc
+    if isinstance(record, FrameEvidence):
+        return indexes
+    _check_verified_static_source_files(
+        files, root, candidate, position.directory, summary
+    )
+    if not verify_values:
+        # Full callers re-open the source through consume_provenance. Planning
+        # checks the exact selection against bounded upstream source evidence.
+        from mania.preprocessing.namd_runtime import bounded_frame_only_input
+
+        owned = tuple(candidate / ref.path for ref in summary.artifact_references)
+        _, bindings = bounded_frame_only_input(
+            system, excluded_paths=(*excluded_paths, candidate / "summary.json", *owned)
+        )
+        planned_indexes, sampling = _resolve_derived_selection(system, bindings)
+        if (
+            record.identity != system.identity(project)
+            or record.source_frame_count != bindings.order.derived_frame_count
+            or record.sources != bindings.sources
+            or record.frames != _verified_frames(bindings, planned_indexes, sampling)
+        ):
+            raise StaticRinMatchingError(
+                "Verified frame evidence differs from source or selection"
+            )
+        record._validate_methods(summary.methods)
+    if indexes != record.indexes or any(
+        not isinstance(frame, VerifiedFileFrame) for frame in record.frames
+    ):
+        raise StaticRinMatchingError(
+            "Verified static RIN physical population is incomplete"
+        )
+    return tuple(
+        Decimal(frame.scientific_time_ps)
+        for frame in record.frames
+        if isinstance(frame, VerifiedFileFrame)
+    )
+
+
+def _check_verified_static_source_files(
+    files: dict[str, Any],
+    root: Path,
+    result: Path,
+    directory: str,
+    summary: Any,
+) -> None:
+    refs = {
+        (ref.role, result / ref.path, ref.sha256)
+        for ref in summary.artifact_references
+        if ref.path.startswith(directory + "/")
+        or ref.role in {"effective_config", "run_provenance"}
+    }
+    for role in (
+        "centrality",
+        "static_rin_graph",
+        "residue_table",
+        "protein_contact_edges",
+        "edge_semantics",
+        "effective_config",
+        "run_provenance",
+    ):
+        evidence = files[role]
+        if (role, root / evidence.path, evidence.sha256) not in refs:
+            raise StaticRinMatchingError(
+                f"Verified static RIN source does not bind its owned {role}"
+            )
+
+
 def read_static_rin_matching(
-    path: str | Path, *, verify_science: bool = True
+    path: str | Path,
+    *,
+    verify_science: bool = True,
+    excluded_paths: tuple[Path, ...] = (),
 ) -> tuple[_ExplicitMatching, tuple[Any, ...], str]:
     from mania.artifact_inventory_io import stream_file_sha256
     from mania.canonical_reference_io import read_protein_reference
     from mania.canonical_residue_mapping_io import read_residue_mapping
     from mania.input_binding import verify_authority
-    from mania.output_paths import require_input_file
+    from mania.output_paths import require_bounded_authority_file, require_input_file
     from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
 
     source = require_input_file(Path(path).absolute())
+    if excluded_paths:
+        require_bounded_authority_file(source, excluded_paths)
     raw = source.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         raise StaticRinMatchingError("Matching JSON must be strict UTF-8 without BOM")
@@ -1291,9 +1498,15 @@ def read_static_rin_matching(
     root = source.parent
     contexts = []
     for member in matching.members:
-        _bound_member_file(root, member.centrality, member.identity, "centrality")
+        _bound_member_file(
+            root,
+            member.centrality,
+            member.identity,
+            "centrality",
+            excluded_paths=excluded_paths,
+        )
         artifact, files, signature = _read_scientific_source(
-            root, member, verify_values=verify_science
+            root, member, verify_values=verify_science, excluded_paths=excluded_paths
         )
         mapping = None
         reference = None
@@ -1306,12 +1519,20 @@ def read_static_rin_matching(
             if reference.reference != member.reference:
                 raise StaticRinMatchingError("Unverified/mismatched reference identity")
             path_mapping = _bound_member_file(
-                root, member.residue_mapping, member.identity, "residue_mapping"
+                root,
+                member.residue_mapping,
+                member.identity,
+                "residue_mapping",
+                excluded_paths=excluded_paths,
             )
             mapping = read_residue_mapping(path_mapping, reference=reference)
             if mapping.identity != member.identity:
                 raise StaticRinMatchingError("Mapping source identity mismatch")
             for authority in mapping.authority:
+                if excluded_paths:
+                    require_bounded_authority_file(
+                        root / authority.path, excluded_paths
+                    )
                 verify_authority(root, authority, member.identity)
         elif member.reference is not None:
             raise StaticRinMatchingError(
@@ -1320,6 +1541,11 @@ def read_static_rin_matching(
         contexts.append((artifact, signature, mapping, reference))
     for pair in matching.pairs:
         a, b = contexts[pair.a], contexts[pair.b]
+        if a[1][0] != b[1][0]:
+            raise StaticRinMatchingError(
+                "Static RIN source sampling axes differ. "
+                "Choose sources on the same axis."
+            )
         if a[1] != b[1]:
             raise StaticRinMatchingError(
                 "Incompatible scientific RIN definition/options/population"

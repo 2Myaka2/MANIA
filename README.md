@@ -1,81 +1,23 @@
-# MANIA source snapshot · снимок исходников
+# MANIA
 
-**[Русское руководство](docs/rus/README.md) · [English guide](docs/eng/README.md)**
+**[English guide](docs/eng/README.md) · [Русское руководство](docs/rus/README.md)**
 
-This public source snapshot includes RMSF, isolated/with-environment SASA,
-SASA `frame_stride`, B-01 source-path compatibility and the 3,840-point default.
-Package metadata remains **0.2.0**; this is a source-branch update, not a new
-numbered software release. Record the public Git commit when identifying this
-code: version 0.2.0 alone cannot distinguish it from the initial public snapshot.
+## English
 
-Этот публичный снимок исходников включает RMSF, isolated/with-environment SASA,
-SASA `frame_stride`, исправление путей B-01 и сетку по умолчанию из 3840 точек.
-Версия в метаданных остаётся **0.2.0**; это обновление ветки исходников, а не
-новый нумерованный выпуск. Для идентификации кода сохраняйте публичный Git commit:
-одной версии 0.2.0 недостаточно для отличия от первоначального публичного снимка.
+MANIA analyzes molecular trajectories from a YAML request and records scientific CSV/JSON, method statuses and provenance. Use the four basic examples to try contacts, residue networks and other methods in an independent workspace. The `mania-wania` distribution and `mania` command/import are both at **0.2.0**. Install the intended source commit in a fresh environment with the optional `md` extra to read coordinates. Core works independently of the optional NaPi2b profile, the FAIR project and the WANIA viewer. [Installation and first run](docs/eng/quickstart.md#install)
 
-MANIA analyzes molecular trajectories from an explicit YAML request and records
-scientific CSV/JSON, method statuses and provenance. Implemented methods include
-protein and supplied-partner contacts, Rg, explicit-reference RMSD, static and
-temporal residue networks, fingerprints, PCA, clustering, comparisons, replica
-aggregation and QC with supplied authority.
+For a NAMD export, inspect the PSF and DCD independently. Derived Exploratory runs require a matching externally prepared PSF, verified atom and frame correspondence, and chemistry for the loaded PSF. Analyze file frames with unknown physical time, or verify time from original writes and linked checkpoints. Both source tutorials read one runtime DCD per input. [Inspection](docs/eng/namd-inspection.md#synthetic) · [Frame-only tutorial](docs/eng/namd-inspection.md#frame-only) · [Verified-segments tutorial](docs/eng/namd-inspection.md#verified-segments)
 
-MANIA анализирует молекулярные траектории по явному YAML-запросу и сохраняет
-научные CSV/JSON, статусы методов и происхождение результатов. Реализованы
-контакты белка и явно заданных партнёров, Rg, RMSD с явным эталоном, статические
-и временные сети остатков, fingerprints, PCA, кластеризация, сравнения, агрегация
-реплик и QC по переданным научным источникам.
+MANIA supports RMSF and isolated/with-environment SASA with a 3,840-point grid and an independent SASA frame stride. The retained Python clustering API writes `conformation_labels_{condition}.csv` using deterministic k-means on fingerprints or PCA coordinates. Equivalence to notebook PCA-to-k-means is unverified. [Settings](docs/eng/configuration.md#sasa-frame-stride) · [Scientific definitions](docs/eng/science.md#clustering)
 
-The distribution is **`mania-wania`**, the command/import **`mania`**. Python
->=3.11 is required; technical checks cover specific Linux Python
-3.11/3.12 environments. Coordinate reading requires the optional `md` extra
-(MDAnalysis==2.10.0); `science` is its compatibility alias. NaPi2b is separately
-installed and explicitly selected. Core works independently; FAIR is a separate
-scientific project and WANIA an external visualization application.
+Strict modes require appropriate nonperiodic or externally prepared coordinates. Exploratory records `SCIENTIFIC_VALIDATION_NOT_PERFORMED`, `authoritative_release_eligible=false` and, where applicable, `PBC_UNVERIFIED`. MANIA does not apply MIC, wrapping, unwrapping or centering, or compute secondary structure. The examples exercise synthetic data. Real-input scientific qualification remains incomplete. Artifact integrity and a verified clock cannot establish physical PBC suitability, biological correctness or publication readiness. [Results and qualification](docs/eng/outputs.md#qualification)
 
-Дистрибутив — **`mania-wania`**, команда/импорт — **`mania`**. Нужен Python >=3.11;
-технические проверки этой версии относятся к конкретным Linux-окружениям Python
-3.11/3.12. Чтение координат требует extra `md` (MDAnalysis==2.10.0); `science` —
-совместимый псевдоним extra. NaPi2b устанавливается и выбирается отдельно. Core
-независим; FAIR — отдельный научный проект, WANIA — внешняя визуализация.
+## Русский
 
-Follow the [English quickstart](docs/eng/quickstart.md) or
-[русский быстрый старт](docs/rus/quickstart.md) to install from source,
-run the four synthetic examples in your own directory, and describe your own
-trajectory.
+MANIA анализирует молекулярные траектории по YAML-запросу и сохраняет научные таблицы CSV/JSON, статусы методов и сведения о происхождении результатов. Четыре базовых примера позволяют попробовать расчёт контактов, сетей остатков и другие методы в отдельной рабочей папке. Версия дистрибутива `mania-wania` и команды/импорта `mania` — **0.2.0**. Для чтения координат установите выбранную ревизию исходников в новое окружение с дополнительными зависимостями `md`. Ядро работает независимо от необязательного профиля NaPi2b, проекта FAIR и приложения визуализации WANIA. [Установка и первый запуск](docs/rus/quickstart.md#install)
 
-В руководствах показаны установка из исходников, четыре синтетических
-примера в своей папке и описание собственной траектории.
+Для экспорта NAMD сначала проверьте PSF и DCD по отдельности. Расчёт производного входа в Exploratory требует подготовленного внешним инструментом PSF, подтверждённого соответствия атомов и кадров и данных о химических элементах загруженного PSF. Можно анализировать кадры файла при неизвестном физическом времени или подтвердить время по исходным записям координат и связанным контрольным точкам. В обоих примерах из исходного дерева используется один расчётный DCD на вход. [Диагностика](docs/rus/namd-inspection.md#synthetic) · [Расчёт по кадрам](docs/rus/namd-inspection.md#frame-only) · [Проверенные сегменты](docs/rus/namd-inspection.md#verified-segments)
 
-The retained Python clustering API writes `conformation_labels_{condition}.csv`
-using deterministic dependency-free k-means on a binary contact fingerprint or
-PCA coordinates. It does not claim notebook PCA-to-k-means parity; consult the
-[scientific definitions](docs/eng/science.md#clustering).
+MANIA вычисляет RMSF и SASA для изолированной группы и группы с окружением. По умолчанию сетка SASA содержит 3840 точек, шаг отбора кадров SASA задаётся отдельно. Сохранённый Python API кластеризации записывает `conformation_labels_{condition}.csv` с помощью детерминированного k-means по контактным отпечаткам или координатам PCA. Эквивалентность цепочке PCA и k-means в ноутбуке не проверена. [Настройки](docs/rus/configuration.md#sasa-frame-stride) · [Научные определения](docs/rus/science.md#clustering)
 
-Сохранённый Python API кластеризации записывает `conformation_labels_{condition}.csv`
-детерминированным k-means без дополнительных зависимостей по бинарным контактным
-признакам либо координатам PCA. Равенство notebook PCA-to-k-means не заявляется;
-см. [научные определения](docs/rus/science.md#clustering).
-
-**Scientific limits / Научные ограничения.** Strict modes require nonperiodic
-or externally prepared coordinates with appropriate evidence. Exploratory reads
-explicitly unverified coordinates as supplied and always records
-`SCIENTIFIC_VALIDATION_NOT_PERFORMED`, `authoritative_release_eligible=false`
-and, when applicable, `PBC_UNVERIFIED`. There is no internal MIC, wrap, unwrap or
-centering. This source snapshot computes RMSF/SASA; see the
-[settings](docs/eng/configuration.md#rmsf-sasa) and
-[definitions](docs/eng/science.md#rmsf-sasa). Technical verification is separate
-from scientific qualification of each intended input and use. Secondary-structure computation remains unimplemented.
-Real-input scientific qualification is incomplete; technical success and artifact
-integrity do not establish biological correctness or publication readiness.
-
-Строгие режимы требуют непериодических либо внешне подготовленных координат
-с соответствующими доказательствами. Exploratory читает явно непроверенные
-координаты как есть и сохраняет указанные признаки неполной квалификации.
-Внутренних MIC, wrap, unwrap и центрирования нет. Этот снимок вычисляет
-RMSF/SASA; см. [настройки](docs/rus/configuration.md#rmsf-sasa)
-и [определения](docs/rus/science.md#rmsf-sasa). Техническая проверка отделена
-от научной квалификации каждого предполагаемого входа и применения. Вторичная структура не вычисляется. Научная квалификация реальных
-входов не завершена; технический
-успех и целостность артефактов не доказывают правильность биологии или готовность
-к научной публикации.
+Строгие режимы требуют пригодных непериодических или подготовленных внешним инструментом координат. Exploratory сохраняет `SCIENTIFIC_VALIDATION_NOT_PERFORMED`, `authoritative_release_eligible=false` и, когда применимо, `PBC_UNVERIFIED`. MANIA не выполняет MIC, wrap, unwrap, центрирование и расчёт вторичной структуры. Примеры используют синтетические данные. Научная квалификация реальных входов не завершена. Целостность артефактов и подтверждённое время не устанавливают пригодность координат с учётом PBC, биологическую корректность или готовность к научной публикации. [Результаты и квалификация](docs/rus/outputs.md#qualification)

@@ -4,8 +4,8 @@ Choose a complete guide / Выберите полное руководство:
 
 | Language / Язык | Start / Начало | Reference / Справочник |
 | --- | --- | --- |
-| Русский | [Руководство](rus/README.md) · [Быстрый старт](rus/quickstart.md) | [Режимы](rus/modes.md) · [Наука](rus/science.md) · [Результаты](rus/outputs.md) |
-| English | [User guide](eng/README.md) · [Quickstart](eng/quickstart.md) | [Modes](eng/modes.md) · [Science](eng/science.md) · [Outputs](eng/outputs.md) |
+| Русский | [Руководство](rus/README.md) · [Быстрый старт](rus/quickstart.md) | [Режимы](rus/modes.md) · [Экспорт NAMD](rus/namd-inspection.md) · [Наука](rus/science.md) · [Результаты](rus/outputs.md) |
+| English | [User guide](eng/README.md) · [Quickstart](eng/quickstart.md) | [Modes](eng/modes.md) · [NAMD exports](eng/namd-inspection.md) · [Science](eng/science.md) · [Outputs](eng/outputs.md) |
 
 Both languages cover the same implemented behavior, parameters and scientific
 limitations. Start with the synthetic tutorial, then select methods and evidence

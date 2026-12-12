@@ -1,0 +1,37 @@
+schema_version: mania.run_config.v2
+project: synthetic-segments
+mode: exploratory
+systems:
+  - id: protein
+    trajectory_id: exported
+    replica_id: r1
+    condition: synthetic
+    variant_id: synthetic-control
+    engine: namd
+    topology: prepared/derivative.psf
+    trajectories: [prepared/derivative.dcd]
+    namd_input:
+      derived_topology_path: order/derived.json
+      elements_path: elements/control.json
+      time:
+        kind: verified_segments
+        lineage_path: lineage/segments.json
+    pbc:
+      mode: unverified
+      declaration: "Physical PBC suitability has not been established for this export."
+    physical_time:
+      production_start_ns: 0.01
+      production_end_ns: 0.06
+      frame_stride_ps: 10.0
+      windows:
+        length_ns: 0.02
+        step_ns: 0.02
+        overlap_percent: 0.0
+        boundary_profile: mania.window_boundaries.inclusive.v1
+methods:
+  contacts: {selection: protein}
+  rg: {selection: protein}
+  physical_windows: {}
+output:
+  root: results-segments
+  retain_perframe: true

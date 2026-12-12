@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.util
 import json
+from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
+from mania.canonical_reference import AuthorityBinding
 from mania.input_binding import (
     FrameRequest,
     InputBinding,
@@ -28,6 +32,15 @@ from mania.preprocessing.trajectory_runtime import (
 )
 from mania.run_config import QC, RMSD, RunConfig, RunPreflightError, System
 
+if TYPE_CHECKING:
+    from mania.preprocessing.namd_runtime import FrameOnlyBindings
+    from mania.preprocessing.physical_time_execution import (
+        PreprocessingTemporalExecution,
+    )
+    from mania.preprocessing.physical_time_sampling import (
+        ResolvedPhysicalTimeSamplingPlan,
+    )
+
 
 @dataclass
 class InputExecution:
@@ -39,18 +52,31 @@ class InputExecution:
     artifacts: list[tuple[str, Path, str | None]] = field(default_factory=list)
     observed_frames: list[tuple[int, float | None]] = field(default_factory=list)
     source_frame_count: int | None = None
+    exact_times_ps: tuple[str, ...] | None = None
 
 
-def validate_authorities(config: RunConfig) -> None:
+def validate_authorities(
+    config: RunConfig, *, bounded_trajectory_paths: tuple[Path, ...] = ()
+) -> tuple[Path, ...]:
     """Read closed authorities; defer large coordinate/hash work to execution."""
     from mania.biological_annotations_io import read_system_annotations
     from mania.canonical_reference_io import read_protein_reference
     from mania.canonical_residue_mapping_io import read_residue_mapping
+    from mania.output_paths import require_bounded_authority_file
     from mania.preprocessing.molecular_partner_metadata_io import (
         read_molecular_partner_metadata,
         read_strict_json,
     )
     from mania.run_config import merge_methods
+
+    protected_paths: list[Path] = []
+
+    def check_authority(root: Path, authority: AuthorityBinding) -> None:
+        if config.schema_version == "mania.run_config.v2":
+            path = binding_path(root, authority.path)
+            require_bounded_authority_file(path, bounded_trajectory_paths)
+            protected_paths.append(path)
+        verify_authority(root, authority, authority.source_identity)
 
     try:
         verify_input_checksum_manifest(config, execution=False)
@@ -170,12 +196,11 @@ def validate_authorities(config: RunConfig) -> None:
                 if mapping.identity != system.identity(config.project):
                     raise ValueError("Mapping input identity differs")
                 for authority in mapping.authority:
-                    verify_authority(
+                    check_authority(
                         system.input_binding_path.parent
                         if system.input_binding_path
                         else system.mapping_path.parent,
                         authority,
-                        authority.source_identity,
                     )
             annotations = [
                 system.annotations_path,
@@ -192,7 +217,7 @@ def validate_authorities(config: RunConfig) -> None:
                 if table.identity != system.identity(config.project):
                     raise ValueError("Annotation input identity differs")
                 for authority in table.authority:
-                    verify_authority(path.parent, authority, authority.source_identity)
+                    check_authority(path.parent, authority)
             if system.partners_path:
                 read_molecular_partner_metadata(system.partners_path)
             if system.input_binding_path:
@@ -244,7 +269,9 @@ def validate_authorities(config: RunConfig) -> None:
             from mania.analysis.static_rin_comparison import read_static_rin_matching
 
             matching, _, _ = read_static_rin_matching(
-                comparison.matching_path, verify_science=False
+                comparison.matching_path,
+                verify_science=False,
+                excluded_paths=bounded_trajectory_paths,
             )
             expected = tuple(
                 next(
@@ -264,6 +291,7 @@ def validate_authorities(config: RunConfig) -> None:
                 )
     except (OSError, ValueError) as exc:
         raise RunPreflightError(f"Scientific authority: {exc}") from exc
+    return tuple(protected_paths)
 
 
 def binding_path(root: Path, path: str) -> Path:
@@ -279,37 +307,70 @@ def binding_path(root: Path, path: str) -> Path:
 
 class _TrajectoryGuard:
     def __init__(
-        self, runtime: Any, system: System, cancel: Callable[[], None]
+        self,
+        runtime: Any,
+        system: System,
+        cancel: Callable[[], None],
+        *,
+        exact_times_ps: tuple[str, ...] | None = None,
     ) -> None:
         self.runtime, self.system, self.cancel = runtime, system, cancel
+        self.exact_times_ps = exact_times_ps
 
     def __iter__(self) -> Iterator[Any]:
-        for timestep in self.runtime.trajectory:
-            self.check(timestep)
-            yield timestep
+        for index, timestep in enumerate(self.runtime.trajectory):
+            yield self.check(timestep, index)
 
     def __len__(self) -> int:
         return len(self.runtime.trajectory)
 
     def __getitem__(self, index: int) -> Any:
         timestep = self.runtime.trajectory[index]
-        self.check(timestep)
-        return timestep
+        return self.check(timestep, index)
 
-    def check(self, timestep: Any) -> None:
+    def check(self, timestep: Any, index: int) -> Any:
         self.cancel()
         if self.system.pbc.mode == "nonperiodic":
             dimensions = timestep.dimensions
             if dimensions is not None and any(float(v) != 0.0 for v in dimensions[:3]):
                 raise ValueError("Unit cell contradicts explicit nonperiodicity")
+        frame_only = getattr(self.system, "frame_only", False)
+        if frame_only or self.exact_times_ps is not None:
+            if type(timestep.frame) is not int or timestep.frame != index:
+                raise ValueError("Reader returned a different file frame index")
+        if frame_only:
+            from mania.preprocessing.frame_evidence import FrameOnlyTimestep
+
+            return FrameOnlyTimestep(timestep)
+        if self.exact_times_ps is not None:
+            from mania.preprocessing.frame_evidence import VerifiedTimeTimestep
+
+            expected = float(self.exact_times_ps[index])
+            if timestep.time != expected:
+                raise ValueError("Reader returned a different verified frame time")
+            return VerifiedTimeTimestep(timestep, expected)
+        return timestep
 
 
 class _RuntimeGuard:
     def __init__(
         self, runtime: Any, system: System, cancel: Callable[[], None]
     ) -> None:
+        from mania.preprocessing.namd_runtime import verified_exact_times_ps
+
         self._runtime = runtime
-        self.trajectory: Any = _TrajectoryGuard(runtime, system, cancel)
+        self.exact_times_ps = verified_exact_times_ps(runtime.trajectory)
+        if system.verified_segments and (
+            self.exact_times_ps is None
+            or len(self.exact_times_ps) != len(runtime.trajectory)
+        ):
+            raise ValueError("Missing complete indexed clock on verified runtime")
+        self.trajectory: Any = _TrajectoryGuard(
+            runtime,
+            system,
+            cancel,
+            exact_times_ps=self.exact_times_ps if system.verified_segments else None,
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._runtime, name)
@@ -320,6 +381,8 @@ def load_runtime(
     cancel: Callable[[], None],
     *,
     execution_condition: str | None = None,
+    verified_bindings: FrameOnlyBindings | None = None,
+    excluded_paths: tuple[Path, ...] = (),
 ) -> PreprocessingConditionLoadResult:
     from mania.preprocessing.namd_runtime import NAMDControlPaths
     from mania.preprocessing.trajectory_loader import load_single_condition_runtime
@@ -342,17 +405,65 @@ def load_runtime(
             trajectory_paths=system.trajectories,
         ),
         namd_authority=control,
+        derived_system=system if system.derived_input else None,
+        verified_bindings=verified_bindings,
+        excluded_paths=excluded_paths,
     )
     if not result.passed or result.runtime is None:
         raise RunPreflightError(
             "Trajectory load failed: " + "; ".join(i.message for i in result.issues)
         )
+    # The controller owns the reader only after this function returns.
+    try:
+        _check_loaded_binding(
+            system, result.runtime.frame_bindings, excluded_paths=excluded_paths
+        )
+        return replace(
+            result,
+            runtime=replace(
+                result.runtime,
+                runtime_object=_RuntimeGuard(
+                    result.runtime.runtime_object, system, cancel
+                ),
+            ),
+        )
+    except BaseException:
+        cast(Any, result.runtime.runtime_object).trajectory.close()
+        raise
+
+
+def _check_loaded_binding(
+    system: System,
+    derived: FrameOnlyBindings | None = None,
+    *,
+    excluded_paths: tuple[Path, ...] = (),
+) -> None:
     if system.input_binding_path:
         from mania.input_binding import read_input_binding
 
-        binding = read_input_binding(
-            system.input_binding_path, root=system.input_binding_path.parent
-        )
+        path = system.input_binding_path
+        root = path.parent
+        if system.verified_segments and system.pbc.mode == "prepared":
+            from mania.output_paths import (
+                require_bounded_authority_file,
+                require_input_files,
+            )
+            from mania.preprocessing.molecular_partner_metadata_io import (
+                read_strict_json,
+            )
+
+            require_bounded_authority_file(path, system.trajectories)
+            read_strict_json(path)
+            binding = InputBinding.model_validate_json(path.read_bytes())
+            sources = tuple(binding_path(root, f.path) for f in binding.files)
+            if any(source in excluded_paths for source in (path, *sources)):
+                raise RunPreflightError(
+                    "Preparation evidence overlaps owned result files"
+                )
+            require_input_files((path, *sources, *excluded_paths))
+            binding.verify(root)
+        else:
+            binding = read_input_binding(path, root=root)
         if system.pbc.mode == "prepared":
             prep = binding.preparation
             if (
@@ -376,13 +487,149 @@ def load_runtime(
                 raise RunPreflightError(
                     "Prepared coordinate evidence differs from selected inputs"
                 )
-    return replace(
-        result,
-        runtime=replace(
-            result.runtime,
-            runtime_object=_RuntimeGuard(result.runtime.runtime_object, system, cancel),
-        ),
+            if system.verified_segments:
+                _check_prepared_segment_sources(
+                    system, binding, derived, excluded_paths
+                )
+
+
+def _check_prepared_segment_sources(
+    system: System,
+    binding: InputBinding,
+    derived: FrameOnlyBindings | None,
+    excluded_paths: tuple[Path, ...],
+    *,
+    bounded: bool = False,
+) -> None:
+    from decimal import Decimal
+
+    from mania.output_paths import require_bounded_authority_file, require_input_files
+    from mania.preprocessing.namd_authority import (
+        ElementControl,
+        TimeControl,
+        read_control,
     )
+    from mania.preprocessing.namd_runtime import (
+        NAMDControlPaths,
+        verified_exact_times_ps,
+    )
+    from mania.preprocessing.trajectory_loader import load_single_condition_runtime
+
+    if derived is None or derived.lineage is None or system.input_binding_path is None:
+        raise RunPreflightError(
+            "Prepared verified time requires the complete derived proof"
+        )
+    lineage = derived.lineage
+    if (
+        len(lineage.segments) != 1
+        or lineage.ordered_parent_indices
+        != tuple(range(derived.order.parent_atom_count))
+        or tuple(frame.parent_frame for frame in lineage.frames)
+        != tuple(range(len(lineage.segments[0].writes)))
+    ):
+        raise RunPreflightError(
+            "Prepared verified time requires one complete same-topology raw segment "
+            "with every atom and frame in its original order"
+        )
+    files = {f.role: f for f in binding.files}
+    if not {"raw_trajectory", "raw_namd_time", "raw_namd_elements"} <= files.keys():
+        raise RunPreflightError(
+            "Prepared verified time requires independent raw_trajectory, "
+            "raw_namd_time and raw_namd_elements roles"
+        )
+    root = system.input_binding_path.parent
+    raw = binding_path(root, files["raw_trajectory"].path)
+    segment = lineage.segments[0]
+    if raw != Path(segment.dcd.path):
+        raise RunPreflightError(
+            "Prepared raw DCD differs from the verified source segment"
+        )
+    controls = NAMDControlPaths(
+        binding_path(root, files["raw_namd_elements"].path),
+        binding_path(root, files["raw_namd_time"].path),
+    )
+    if any(path in excluded_paths for path in (raw, controls.elements, controls.time)):
+        raise RunPreflightError("Raw NAMD roles overlap owned result files")
+    require_input_files((*excluded_paths, raw, controls.elements, controls.time))
+    trajectory_paths = (raw, *system.trajectories)
+    for path in (controls.elements, controls.time):
+        require_bounded_authority_file(path, trajectory_paths)
+    time = read_control(controls.time, TimeControl)
+    if time.config != segment.config or time.log != segment.log:
+        raise RunPreflightError(
+            "Raw NAMD clock requires config and log from the same "
+            "verified source segment"
+        )
+    elements = read_control(controls.elements, ElementControl)
+    raw_psf = Path(lineage.parent_psf.path)
+    if (
+        elements.psf != lineage.parent_psf
+        or elements.source_directory != derived.elements.source_directory
+        or elements.sources != derived.elements.sources
+        or {e.atom_type: e.element for e in elements.entries}
+        != {e.atom_type: e.element for e in derived.elements.entries}
+        or time.dcd.path != str(raw)
+    ):
+        raise RunPreflightError("Independent raw chemistry or DCD authority differs")
+    nested = tuple(Path(source.path) for source in (time.config, time.log))
+    if (
+        any(path in excluded_paths for path in nested)
+        or len(
+            {
+                raw_psf,
+                raw,
+                controls.elements,
+                controls.time,
+                *nested,
+            }
+        )
+        != 6
+    ):
+        raise RunPreflightError("Raw NAMD controls alias another role or owned result")
+    require_input_files(
+        (*excluded_paths, raw_psf, raw, controls.elements, controls.time, *nested)
+    )
+    for source in (time.config, time.log):
+        path = Path(source.path)
+        require_bounded_authority_file(path, trajectory_paths)
+        if not path.is_relative_to(Path(derived.order.source_root)):
+            raise RunPreflightError(
+                "Raw NAMD temporal authority escapes the source workspace"
+            )
+    from mania.preprocessing.namd_authority import literal_config
+
+    try:
+        structure = Path(literal_config(Path(time.config.path))["structure"])
+    except ValueError as exc:
+        raise RunPreflightError(
+            f"Prepared raw input requires a native v1 original source config ({exc})"
+        ) from exc
+    if not structure.is_absolute():
+        structure = Path(time.config.path).parent / structure
+    if structure.resolve(strict=True) != raw_psf:
+        raise RunPreflightError("Raw NAMD time authority names a different topology")
+    if bounded:
+        return
+    loaded = load_single_condition_runtime(
+        PreprocessingConditionRuntimeInput("raw", raw_psf, (raw,)),
+        namd_authority=controls,
+    )
+    if not loaded.passed or loaded.runtime is None:
+        raise RunPreflightError(
+            "Independent raw NAMD loaded chemistry or exact time failed"
+        )
+    trajectory = cast(Any, loaded.runtime.runtime_object).trajectory
+    try:
+        exact = verified_exact_times_ps(trajectory)
+        if exact is None or tuple(map(Decimal, exact)) != tuple(
+            Decimal(frame.time_ps) for frame in lineage.frames
+        ):
+            raise RunPreflightError(
+                "Independent raw and prepared full exact axes differ"
+            )
+        derived.assert_unchanged()
+    finally:
+        trajectory.close()
 
 
 def atom_keys(group: Any, engine: Literal["gromacs", "namd"]) -> tuple[Any, ...]:
@@ -512,6 +759,63 @@ def write_source_rows(
     )
 
 
+class _ResolvedMethodFrames:
+    """Track selected reader access and collect actual streaming results."""
+
+    def __init__(self, ledger: Any, method: str, trajectory: Any) -> None:
+        self.ledger, self.method, self.trajectory = ledger, method, trajectory
+        self.active_index: int | None = None
+        self.rows: list[Any] = []
+
+    def __iter__(self) -> Iterator[tuple[int, Any]]:
+        for index in self.ledger.indexes:
+            self.ledger.attempt(self.method, index)
+            self.active_index = index
+            try:
+                timestep = self.trajectory[index]
+            except Exception as exc:
+                self.abort(exc)
+                raise
+            yield index, timestep
+
+    def observed(self, result: Any) -> None:
+        self.rows.append(result)
+        self.active_index = None
+
+    def abort(self, error: BaseException) -> None:
+        if self.active_index is not None:
+            self.ledger.finish(
+                self.method,
+                self.active_index,
+                state="cancelled" if isinstance(error, KeyboardInterrupt) else "failed",
+                reason=str(error) or type(error).__name__,
+            )
+            self.active_index = None
+
+
+@contextmanager
+def _attempt_measurement(
+    execution: InputExecution, method: str, index: int, *, row_count: int
+) -> Iterator[None]:
+    ledger = execution.values.get("frame_evidence")
+    if ledger is not None:
+        ledger.attempt(method, index)
+    try:
+        yield
+    except (Exception, KeyboardInterrupt) as exc:
+        if ledger is not None:
+            ledger.finish(
+                method,
+                index,
+                state="cancelled" if isinstance(exc, KeyboardInterrupt) else "failed",
+                reason=str(exc) or type(exc).__name__,
+            )
+        raise
+    else:
+        if ledger is not None:
+            ledger.finish(method, index, row_count=row_count)
+
+
 def execute_contacts(
     execution: InputExecution,
     loaded: PreprocessingConditionLoadResult,
@@ -521,6 +825,7 @@ def execute_contacts(
     progress: Callable[[Any], None] | None,
 ) -> None:
     from mania.preprocessing.trajectory_contacts import (
+        PreprocessingConditionContactsResult,
         PreprocessingContactDetectionOptions,
         compute_condition_contacts,
     )
@@ -539,6 +844,7 @@ def execute_contacts(
     from mania.preprocessing.trajectory_rmsd_io import atomic_json
 
     system = execution.system
+    ledger = execution.values.get("frame_evidence")
     frame_options = system.frames
     indexes = execution.values.get("selected_indexes", frame_options.indexes)
     sampling = (
@@ -555,23 +861,98 @@ def execute_contacts(
     def observed(condition: str, index: int, time_ps: float | None) -> None:
         execution.observed_frames.append((index, time_ps))
 
-    result = compute_condition_contacts(
-        loaded,
-        options=PreprocessingContactDetectionOptions(
-            cutoff_distance=options.cutoff_distance,
-            distance_unit=options.distance_unit,
-            atom_filter=options.atom_filter,
-            contact_selection=options.selection,
-            skip_resnames=options.skip_resnames,
-        ),
-        frame_sampling=sampling,
-        source_frame_indexes=indexes,
-        selected_frame_observer=observed,
-        progress_callback=progress,
+    detection = PreprocessingContactDetectionOptions(
+        cutoff_distance=options.cutoff_distance,
+        distance_unit=options.distance_unit,
+        atom_filter=options.atom_filter,
+        contact_selection=options.selection,
+        skip_resnames=options.skip_resnames,
     )
+    source = None
+    if ledger is not None:
+        assert loaded.runtime is not None
+        source = _ResolvedMethodFrames(
+            ledger, "contacts", cast(Any, loaded.runtime.runtime_object).trajectory
+        )
+    error: BaseException | None = None
+    try:
+        result = compute_condition_contacts(
+            loaded,
+            options=detection,
+            frame_sampling=sampling if source is None else None,
+            source_frame_indexes=indexes if source is None else None,
+            selected_frame_observer=observed if source is None else None,
+            progress_callback=progress,
+            resolved_frames=source,
+            resolved_time_available=system.verified_segments,
+            frame_result_observer=source.observed if source is not None else None,
+        )
+    except (Exception, KeyboardInterrupt) as exc:
+        if source is None:
+            raise
+        source.abort(exc)
+        error = exc
+        result = PreprocessingConditionContactsResult(
+            loaded.condition_name,
+            detection,
+            frame_results=tuple(source.rows),
+            status="partial" if source.rows else "failed",
+        )
     execution.values["contact_options"] = options
     execution.values["contacts"] = result
-    edge_rows, frame_rows = _artifact_rows(result)
+    edge_rows, frame_rows = _artifact_rows(
+        result, require_complete_population=ledger is not None
+    )
+    complete = result.passed and bool(result.frame_results)
+    if ledger is not None:
+        counts = Counter(row["frame_index"] for row in frame_rows)
+        for frame in result.frame_results:
+            if frame.passed:
+                ledger.finish(
+                    "contacts", frame.frame_index, row_count=counts[frame.frame_index]
+                )
+                execution.observed_frames.append((frame.frame_index, frame.time_ps))
+            else:
+                ledger.finish(
+                    "contacts",
+                    frame.frame_index,
+                    state="failed",
+                    reason="; ".join(issue.message for issue in frame.issues),
+                )
+        if complete and not ledger.has_missing:
+            ledger.complete_indexes("contacts")
+
+    def retain_rows() -> None:
+        path = directory / "protein_contacts_perframe.csv"
+        try:
+            _write_csv(path, PROTEIN_CONTACT_PERFRAME_COLUMNS, frame_rows)
+        except (OSError, KeyboardInterrupt):
+            if ledger is not None:
+                execution.values["contact_perframe_write_failed"] = True
+            raise
+        execution.artifacts.append(("protein_contacts_perframe", path, None))
+
+    if ledger is not None and retain and result.frame_results:
+        retain_rows()
+    if error is not None:
+        raise error
+    if ledger is not None and not complete:
+        reasons = (
+            *(issue.message for issue in result.issues),
+            *(
+                issue.message
+                for frame in result.frame_results
+                for issue in frame.issues
+            ),
+        )
+        raise ValueError(
+            "Contact execution did not complete the requested frame population: "
+            + "; ".join(dict.fromkeys(reasons))
+        )
+    if ledger is not None and ledger.has_missing:
+        # Retain observed rows for the resolved points. A full-population aggregate
+        # would give the absent observations an unsupported denominator.
+        return
     if options.min_frequency:
         from mania.preprocessing.trajectory_contact_accumulator import (
             InteractionAccumulator,
@@ -600,15 +981,29 @@ def execute_contacts(
             in accepted
         ]
     from mania.preprocessing.trajectory_contacts_export import (
-        _write_contact_pair_aggregates_csv,
+        _write_contact_aggregates,
     )
 
-    aggregate = _write_contact_pair_aggregates_csv(
-        result, directory / "contact_edges.csv", include_failed_frames=True
-    )
+    aggregate_path = directory / "contact_edges.csv"
+    try:
+        aggregate = _write_contact_aggregates(
+            result,
+            aggregate_path,
+            include_failed_frames=ledger is None,
+            require_complete_population=ledger is not None,
+            raise_on_write_error=ledger is not None,
+        )
+    except (OSError, csv.Error, KeyboardInterrupt):
+        if ledger is not None:
+            execution.values["contact_aggregate_write_failed"] = True
+        raise
     if aggregate.passed:
-        execution.artifacts.append(
-            ("contact_edges", directory / "contact_edges.csv", None)
+        execution.artifacts.append(("contact_edges", aggregate_path, None))
+    elif ledger is not None:
+        execution.values["contact_aggregate_write_failed"] = True
+        raise ValueError(
+            "Contact aggregate publication failed: "
+            + "; ".join(f"{issue.kind}: {issue.message}" for issue in aggregate.issues)
         )
     _write_csv(
         directory / "protein_contact_edges.csv", PROTEIN_CONTACT_EDGE_COLUMNS, edge_rows
@@ -616,24 +1011,13 @@ def execute_contacts(
     execution.artifacts.append(
         ("protein_contact_edges", directory / "protein_contact_edges.csv", None)
     )
-    if retain:
-        _write_csv(
-            directory / "protein_contacts_perframe.csv",
-            PROTEIN_CONTACT_PERFRAME_COLUMNS,
-            frame_rows,
-        )
-        execution.artifacts.append(
-            (
-                "protein_contacts_perframe",
-                directory / "protein_contacts_perframe.csv",
-                None,
-            )
-        )
+    if ledger is None and retain:
+        retain_rows()
     atomic_json(directory / "edge_semantics.json", build_edge_semantics_manifest())
     execution.artifacts.append(
         ("edge_semantics", directory / "edge_semantics.json", None)
     )
-    if not result.passed or not result.frame_results:
+    if not complete:
         raise ValueError(
             "Contact execution failed or selected no source frames: "
             + "; ".join(i.message for i in result.issues)
@@ -734,10 +1118,22 @@ def execute_analysis(
                 step_size=getattr(selected, "step_size", 10),
                 min_frequency=getattr(selected, "min_frequency", 0.25),
             )
+            ledger = values.get("frame_evidence")
+            indexes = (
+                ledger.complete_indexes("contacts") if ledger is not None else None
+            )
             values["temporal_input"] = temporal.load_temporal_rin_input(
                 preprocessing / "protein_contacts_perframe.csv",
                 condition=condition,
                 config=config,
+                completed_frame_indexes=indexes,
+                completed_frame_times_ps=(
+                    {i: ledger.time_ps(i) for i in indexes}
+                    if ledger is not None
+                    and indexes is not None
+                    and execution.system.verified_segments
+                    else None
+                ),
             )
         if method == "temporal_rin":
             result = temporal_rin_metrics.compute_temporal_rin_metrics(
@@ -796,32 +1192,33 @@ def execute_analysis(
 def prepare_sampling(
     execution: InputExecution, loaded: PreprocessingConditionLoadResult
 ) -> None:
-    from mania.dataset_identity import (
-        DatasetTemporalParameters,
-        DatasetTrajectoryIdentity,
-        DatasetTrajectorySpec,
-    )
     from mania.preprocessing.physical_time_execution import (
-        PreprocessingConditionTemporalExecution,
-        PreprocessingTemporalExecution,
         collect_runtime_physical_time_source_frames,
     )
     from mania.preprocessing.physical_time_sampling import (
         resolve_physical_time_sampling,
     )
-    from mania.preprocessing.physical_time_windows import plan_physical_time_windows
 
     system = execution.system
     assert loaded.runtime is not None
-    execution.source_frame_count = len(
-        cast(Any, loaded.runtime.runtime_object).trajectory
-    )
-    if system.physical_time is None:
+    runtime = cast(Any, loaded.runtime.runtime_object)
+    execution.source_frame_count = len(runtime.trajectory)
+    execution.exact_times_ps = getattr(runtime, "exact_times_ps", None)
+    sampling = None
+    if system.derived_input:
+        ledger = execution.values.get("frame_evidence")
+        if ledger is None:
+            raise ValueError(
+                "Derived input sampling requires its verified frame ledger"
+            )
+        execution.values["selected_indexes"] = ledger.indexes
+        sampling = ledger.sampling
+    elif system.physical_time is not None:
+        source_frames = collect_runtime_physical_time_source_frames(loaded)
+        request = PhysicalRequest.model_validate(system.physical_time.model_dump())
+        sampling = resolve_physical_time_sampling(source_frames, temporal=request)
+    if sampling is None:
         return
-    physical = system.physical_time
-    source_frames = collect_runtime_physical_time_source_frames(loaded)
-    request = PhysicalRequest.model_validate(physical.model_dump())
-    sampling = resolve_physical_time_sampling(source_frames, temporal=request)
     if sampling.status == "failed":
         raise ValueError("Physical sampling failed; no geometry is executed")
     execution.values["sampling"] = sampling
@@ -830,41 +1227,78 @@ def prepare_sampling(
     )
     if not execution.values["selected_indexes"]:
         raise ValueError("No resolved physical-time samples")
-    if physical.windows is not None and system.variant_id is not None:
-        windows = physical.windows
-        temporal = DatasetTemporalParameters(
-            production_start_ns=physical.production_start_ns,
-            production_end_ns=physical.production_end_ns,
-            frame_stride_ps=physical.frame_stride_ps,
-            window_length_ns=windows.length_ns,
-            window_step_ns=windows.step_ns,
-            overlap_percent=windows.overlap_percent,
-        )
-        identity = system.identity(execution.values["project"])
-        spec = DatasetTrajectorySpec(
-            identity=DatasetTrajectoryIdentity(
-                dataset_id=identity.project,
-                system_id=identity.system_id,
-                trajectory_id=identity.trajectory_id,
-                variant_id=system.variant_id,
-                engine=identity.engine,
-                condition=identity.condition,
-                replica_id=identity.replica_id,
-                disulfide_state=identity.disulfide_state,
+    temporal = resolve_temporal_execution(
+        system,
+        execution.values["project"],
+        execution.values["execution_condition"],
+        sampling,
+    )
+    if temporal is not None:
+        execution.values["temporal_execution"] = temporal
+
+
+def resolve_temporal_execution(
+    system: System,
+    project: str,
+    condition: str,
+    sampling: ResolvedPhysicalTimeSamplingPlan | None,
+) -> PreprocessingTemporalExecution | None:
+    from mania.dataset_identity import (
+        DatasetTemporalParameters,
+        DatasetTrajectoryIdentity,
+        DatasetTrajectorySpec,
+    )
+    from mania.preprocessing.physical_time_execution import (
+        PreprocessingConditionTemporalExecution,
+        PreprocessingTemporalExecution,
+    )
+    from mania.preprocessing.physical_time_windows import plan_physical_time_windows
+
+    physical = system.physical_time
+    if (
+        sampling is None
+        or physical is None
+        or physical.windows is None
+        or system.variant_id is None
+    ):
+        return None
+    windows = physical.windows
+    temporal = DatasetTemporalParameters(
+        production_start_ns=physical.production_start_ns,
+        production_end_ns=physical.production_end_ns,
+        frame_stride_ps=physical.frame_stride_ps,
+        window_length_ns=windows.length_ns,
+        window_step_ns=windows.step_ns,
+        overlap_percent=windows.overlap_percent,
+    )
+    identity = system.identity(project)
+    spec = DatasetTrajectorySpec(
+        identity=DatasetTrajectoryIdentity(
+            dataset_id=identity.project,
+            system_id=identity.system_id,
+            trajectory_id=identity.trajectory_id,
+            variant_id=system.variant_id,
+            engine=identity.engine,
+            condition=identity.condition,
+            replica_id=identity.replica_id,
+            disulfide_state=identity.disulfide_state,
+        ),
+        temporal=temporal,
+    )
+    return PreprocessingTemporalExecution(
+        (
+            PreprocessingConditionTemporalExecution(
+                condition,
+                spec,
+                sampling,
+                plan_physical_time_windows(
+                    sampling,
+                    temporal=temporal,
+                    boundary_profile=windows.boundary_profile,
+                ),
             ),
-            temporal=temporal,
         )
-        binding = PreprocessingConditionTemporalExecution(
-            execution.values["execution_condition"],
-            spec,
-            sampling,
-            plan_physical_time_windows(
-                sampling, temporal=temporal, boundary_profile=windows.boundary_profile
-            ),
-        )
-        execution.values["temporal_execution"] = PreprocessingTemporalExecution(
-            (binding,)
-        )
+    )
 
 
 class _SelectedTrajectory:
@@ -886,14 +1320,23 @@ def execute_rg(
     from mania.preprocessing.trajectory_frame_sampling import (
         PreprocessingFrameSamplingOptions,
     )
-    from mania.preprocessing.trajectory_rg import compute_condition_rg
+    from mania.preprocessing.trajectory_rg import (
+        PreprocessingConditionRgResult,
+        compute_condition_rg,
+    )
     from mania.preprocessing.trajectory_rg_export import write_rg_timeseries_csv
 
     assert loaded.runtime is not None
     indexes = execution.values.get("selected_indexes", execution.system.frames.indexes)
     selected = loaded
     sampling = None
-    if indexes is not None:
+    ledger = execution.values.get("frame_evidence")
+    source = None
+    if ledger is not None:
+        source = _ResolvedMethodFrames(
+            ledger, "rg", cast(Any, loaded.runtime.runtime_object).trajectory
+        )
+    elif indexes is not None:
         view = _RuntimeGuard.__new__(_RuntimeGuard)
         view._runtime = loaded.runtime.runtime_object
         view.trajectory = _SelectedTrajectory(
@@ -905,8 +1348,32 @@ def execute_rg(
         sampling = PreprocessingFrameSamplingOptions(
             frames.start, frames.stop, frames.stride, frames.max_frames
         )
-    result = compute_condition_rg(selected, atom_group=group, frame_sampling=sampling)
-    if indexes is not None:
+    error: BaseException | None = None
+    try:
+        result = compute_condition_rg(
+            selected,
+            atom_group=group,
+            frame_sampling=sampling,
+            resolved_frames=source,
+            resolved_time_available=execution.system.verified_segments,
+            frame_result_observer=source.observed if source is not None else None,
+        )
+    except (Exception, KeyboardInterrupt) as exc:
+        if source is None:
+            raise
+        source.abort(exc)
+        error = exc
+        result = PreprocessingConditionRgResult(
+            condition_name=loaded.condition_name,
+            status="partial" if source.rows else "failed",
+            runtime_type=loaded.runtime.runtime_type,
+            topology_path=loaded.runtime.topology_path,
+            trajectory_paths=loaded.runtime.trajectory_paths,
+            frame_time_ps=None,
+            rg_unit="angstrom",
+            frame_results=tuple(source.rows),
+        )
+    if source is None and indexes is not None:
         result = replace(
             result,
             frame_results=tuple(
@@ -922,6 +1389,8 @@ def execute_rg(
             ),
         )
     execution.values["rg"] = result
+    if error is not None and not result.frame_results:
+        raise error
     path = directory / "rg_timeseries.csv"
     written = write_rg_timeseries_csv(
         result,
@@ -931,9 +1400,34 @@ def execute_rg(
     )
     if written.passed:
         execution.artifacts.append(("rg_timeseries", path, None))
+    if ledger is not None:
+        for row in result.frame_results:
+            ledger.finish(
+                "rg",
+                row.frame_index,
+                state="completed" if row.passed else "failed",
+                row_count=int(
+                    written.passed and (row.passed or options.include_failed_frames)
+                ),
+                reason=(
+                    None
+                    if row.passed
+                    else "; ".join(issue.message for issue in row.issues)
+                ),
+            )
+        if result.passed and not ledger.has_missing:
+            ledger.complete_indexes("rg")
+        if not execution.observed_frames:
+            execution.observed_frames.extend(
+                (row.frame_index, row.time_ps)
+                for row in result.frame_results
+                if row.passed
+            )
+    if error is not None:
+        raise error
     if not written.passed or not result.passed:
         raise ValueError("Requested Rg calculation failed; failed rows remain evidence")
-    if not execution.observed_frames:
+    if ledger is None and not execution.observed_frames:
         execution.observed_frames.extend(
             (row.frame_index, row.time_ps) for row in result.frame_results
         )
@@ -964,6 +1458,7 @@ def execute_rmsd(
         return
     assert loaded.runtime is not None
     runtime: Any = loaded.runtime.runtime_object
+    ledger = execution.values.get("frame_evidence")
     fit, evaluation = (
         runtime.select_atoms(options.fit_selection),
         runtime.select_atoms(options.evaluation_selection),
@@ -999,11 +1494,12 @@ def execute_rmsd(
         ("topology", execution.system.topology),
         *(("trajectory", p) for p in execution.system.trajectories),
     )
+    verified_sources = execution.values.get("verified_sources", {})
     authorities = tuple(
         AuthorityBinding(
             role=role,
             path=path.relative_to(root).as_posix(),
-            sha256=file_sha256(path),
+            sha256=verified_sources.get(path) or file_sha256(path),
             source_identity=identity,
         )
         for role, path in source_paths
@@ -1066,19 +1562,60 @@ def execute_rmsd(
                     )
                 )
             else:
-                runtime.trajectory[resolved.source_frame_index]
+                index = resolved.source_frame_index
+                if ledger is not None:
+                    ledger.attempt("rmsd", index)
+                try:
+                    runtime.trajectory[index]
+                    samples.append(
+                        _rmsd_frame(
+                            index,
+                            resolved.actual_time_ps,
+                            resolved.requested_sample_index,
+                            resolved.requested_time_ps,
+                            fit,
+                            evaluation,
+                            fit_keys,
+                            evaluation_keys,
+                        )
+                    )
+                except (Exception, KeyboardInterrupt) as exc:
+                    if ledger is not None:
+                        ledger.finish(
+                            "rmsd",
+                            index,
+                            state="cancelled"
+                            if isinstance(exc, KeyboardInterrupt)
+                            else "failed",
+                            reason=str(exc) or type(exc).__name__,
+                        )
+                    raise
+    elif ledger is not None:
+        for ordinal, index in enumerate(ledger.indexes):
+            ledger.attempt("rmsd", index)
+            try:
+                runtime.trajectory[index]
                 samples.append(
                     _rmsd_frame(
-                        resolved.source_frame_index,
-                        resolved.actual_time_ps,
-                        resolved.requested_sample_index,
-                        resolved.requested_time_ps,
+                        index,
+                        ledger.time_ps(index),
+                        ordinal,
+                        None,
                         fit,
                         evaluation,
                         fit_keys,
                         evaluation_keys,
                     )
                 )
+            except (Exception, KeyboardInterrupt) as exc:
+                state = "cancelled" if isinstance(exc, KeyboardInterrupt) else "failed"
+                ledger.finish(
+                    "rmsd",
+                    index,
+                    state=state,
+                    reason=str(exc) or type(exc).__name__,
+                )
+                raise
     else:
         frames = execution.system.frames
         if frames.indexes is not None:
@@ -1110,7 +1647,7 @@ def execute_rmsd(
     if first is None:
         raise ValueError("No selected RMSD reference frame")
     if any(
-        file_sha256(path) != authority.sha256
+        path not in verified_sources and file_sha256(path) != authority.sha256
         for (_, path), authority in zip(
             source_paths, authorities[: len(source_paths)], strict=True
         )
@@ -1127,6 +1664,20 @@ def execute_rmsd(
             path = directory / (role + ".json")
             path.write_bytes(source.read_bytes())
             execution.artifacts.append((role, path, "mania." + role + ".v1"))
+
+    def frame_progress(row: RMSDRow, error: BaseException | None) -> None:
+        assert ledger is not None
+        index = cast(int, row.source_frame_index)
+        if error is None:
+            ledger.finish("rmsd", index, row_count=1)
+        else:
+            ledger.finish(
+                "rmsd",
+                index,
+                state="cancelled" if isinstance(error, KeyboardInterrupt) else "failed",
+                reason=str(error) or type(error).__name__,
+            )
+
     result = measure_rmsd(
         tuple(samples),
         identity=execution.system.identity(execution.values["project"]),
@@ -1140,6 +1691,7 @@ def execute_rmsd(
         else cast(int, first.row.source_frame_index),
         sampling_kind="physical" if physical is not None else "frame",
         authority=authorities,
+        frame_progress=frame_progress if ledger is not None else None,
     )
     write_rmsd_measurement(result, directory)
     execution.values["rmsd"] = result
@@ -1811,6 +2363,11 @@ def verify_input_checksum_manifest(config: RunConfig, *, execution: bool) -> Non
 def validate_legacy_prerequisites(
     config: RunConfig, system: System, options: RMSD
 ) -> None:
+    if system.verified_segments:
+        raise RunPreflightError(
+            "legacy_mapped_ca cannot establish complete same-topology raw/prepared "
+            "correspondence for verified segments. Use ordered generic RMSD selections."
+        )
     if not any(e.profile == "napi2b.legacy.v1" for e in config.extensions):
         raise RunPreflightError(
             "legacy_mapped_ca requires explicitly selected napi2b.legacy.v1"
@@ -2056,6 +2613,10 @@ def project_windows(
 
 
 def result_state(execution: InputExecution, method: str) -> tuple[str, str | None]:
+    if method == "contacts" and execution.system.verified_segments:
+        ledger = execution.values["frame_evidence"]
+        if ledger.has_missing:
+            return "not_applicable", "requested_contact_observations_missing"
     if method == "qc":
         record = execution.values["qc"].records[0]
         return execution.values["qc_state"], record.reason_code
@@ -2106,9 +2667,56 @@ class AtomicEligibilityError(RunPreflightError):
     """A new method prerequisite is unavailable before numerical execution."""
 
 
+def atomic_sample_ordinals(
+    method: str, requested_count: int, missing_ordinals: set[int], frame_stride: int
+) -> range:
+    """Resolve existing RMSF/SASA prerequisites on the complete requested roster."""
+    ordinals = range(0, requested_count, frame_stride)
+    if method == "rmsf":
+        if requested_count - len(missing_ordinals) < 2:
+            raise AtomicEligibilityError(
+                "RMSF requires at least two selected observations"
+            )
+        if 0 in missing_ordinals:
+            raise AtomicEligibilityError(
+                "First selected RMSF reference is missing; replacement is forbidden"
+            )
+    elif not any(ordinal not in missing_ordinals for ordinal in ordinals):
+        raise AtomicEligibilityError(
+            f"SASA frame_stride={frame_stride} selects no observed requested frame"
+        )
+    return ordinals
+
+
 def _atomic_samples(execution: InputExecution, runtime: Any) -> tuple[Any, ...]:
     from mania.preprocessing.trajectory_rmsf_io import Sample
 
+    if execution.system.derived_input and execution.system.physical_time is None:
+        from mania.preprocessing.frame_evidence import resolve_frame_indexes
+
+        indexes = execution.values.get("selected_indexes")
+        if indexes is None:
+            indexes = resolve_frame_indexes(
+                execution.system.frames, len(runtime.trajectory)
+            )
+        ledger = execution.values.get("frame_evidence")
+        return tuple(
+            Sample(
+                requested_sample_index=ordinal,
+                requested_time_ps=None,
+                state="observed",
+                runtime_frame_index=index,
+                source_frame_index=index,
+                prepared_frame_index=index
+                if execution.system.verified_segments
+                and execution.system.pbc.mode == "prepared"
+                else None,
+                actual_time_ps=None if ledger is None else ledger.time_ps(index),
+                time_delta_ps=None,
+                reason=None,
+            )
+            for ordinal, index in enumerate(indexes)
+        )
     physical = execution.values.get("sampling")
     if physical is not None:
         resolved = {s.requested_sample_index: s for s in physical.selected_samples}
@@ -2221,6 +2829,29 @@ def _default_protein(runtime: Any, system: System) -> tuple[Any, tuple[Any, ...]
     return group, keys
 
 
+def check_default_rmsf_ca(
+    runtime: Any, system: System, selection: str, keys: tuple[Any, ...]
+) -> None:
+    if selection != "protein and name CA":
+        return
+    _, protein = _default_protein(runtime, system)
+    residues = {
+        (a.chain_id, a.segment_id, a.resid, a.insertion_code, a.resname)
+        for a in protein
+    }
+    chosen = [
+        (a.chain_id, a.segment_id, a.resid, a.insertion_code, a.resname) for a in keys
+    ]
+    if (
+        len(chosen) != len(set(chosen))
+        or set(chosen) != residues
+        or any(a.atom_name != "CA" or a.element != "C" for a in keys)
+    ):
+        raise AtomicEligibilityError(
+            "Default C-alpha requires exactly one source-proven protein CA per residue"
+        )
+
+
 def _atomic_authorities(
     execution: InputExecution, *, reference: Any = None, legacy_root: Path | None = None
 ) -> tuple[Any, ...]:
@@ -2259,9 +2890,10 @@ def _atomic_authorities(
             )
         )
     result = []
+    verified_sources = execution.values.get("verified_sources", {})
     for ordinal, (role, source) in enumerate(paths):
         path = require_input_file(safe_absolute(source))
-        digest = file_sha256(path)
+        digest = verified_sources.get(path) or file_sha256(path)
         locator = (
             path.relative_to(legacy_root).as_posix()
             if legacy_root is not None
@@ -2292,20 +2924,24 @@ def resolve_atomic_method(
     runtime: Any = loaded.runtime.runtime_object
     global_samples = _atomic_samples(execution, runtime)
     samples = global_samples
-    global_ordinals = tuple(range(len(global_samples)))
+    global_ordinals = tuple(
+        atomic_sample_ordinals(
+            method,
+            len(global_samples),
+            {
+                i
+                for i, sample in enumerate(global_samples)
+                if sample.state != "observed"
+            },
+            options.frame_stride if method == "sasa" else 1,
+        )
+    )
     if method == "sasa":
-        global_ordinals = tuple(range(0, len(global_samples), options.frame_stride))
         samples = tuple(
             global_samples[index].model_copy(update={"requested_sample_index": local})
             for local, index in enumerate(global_ordinals)
         )
     observed = [s for s in samples if s.state == "observed"]
-    if len(observed) < (2 if method == "rmsf" else 1):
-        raise AtomicEligibilityError("Insufficient genuinely observed selected frames")
-    if method == "rmsf" and samples[0].state != "observed":
-        raise AtomicEligibilityError(
-            "First selected RMSF reference is missing; replacement is forbidden"
-        )
     resolved: dict[str, Any] = {
         "runtime": runtime,
         "samples": samples,
@@ -2321,33 +2957,16 @@ def resolve_atomic_method(
             (options.fit_selection, fit_keys),
             (options.atom_selection, evaluation_keys),
         ):
-            if selection == "protein and name CA":
-                _, protein = _default_protein(runtime, execution.system)
-                residues = {
-                    (a.chain_id, a.segment_id, a.resid, a.insertion_code, a.resname)
-                    for a in protein
-                }
-                chosen = [
-                    (a.chain_id, a.segment_id, a.resid, a.insertion_code, a.resname)
-                    for a in keys
-                ]
-                if (
-                    len(chosen) != len(set(chosen))
-                    or set(chosen) != residues
-                    or any(a.atom_name != "CA" or a.element != "C" for a in keys)
-                ):
-                    raise AtomicEligibilityError(
-                        "Default C-alpha requires exactly one source-proven "
-                        "protein CA per residue"
-                    )
-        runtime.trajectory[observed[0].runtime_frame_index]
-        try:
-            fit_coordinates(fit.positions, len(fit_keys))
-            xyz_float64(evaluation.positions, len(evaluation_keys))
-        except (ValueError, FloatingPointError) as exc:
-            raise AtomicEligibilityError(
-                f"RMSF initial fit/evaluation prerequisite: {exc}"
-            ) from exc
+            check_default_rmsf_ca(runtime, execution.system, selection, keys)
+        if not execution.system.frame_only:
+            runtime.trajectory[observed[0].runtime_frame_index]
+            try:
+                fit_coordinates(fit.positions, len(fit_keys))
+                xyz_float64(evaluation.positions, len(evaluation_keys))
+            except (ValueError, FloatingPointError) as exc:
+                raise AtomicEligibilityError(
+                    f"RMSF initial fit/evaluation prerequisite: {exc}"
+                ) from exc
         resolved.update(
             fit=fit,
             evaluation=evaluation,
@@ -2411,18 +3030,20 @@ def resolve_atomic_method(
             radii_for(tuple(a.element for a in target_keys))
             if environment is not None:
                 radii_for(tuple(a.element for a in environment_keys))
-            runtime.trajectory[observed[0].runtime_frame_index]
-            xyz_float64(target.positions, len(target_keys))
-            if environment is not None:
-                xyz_float64(environment.positions, len(environment_keys))
-            np = importlib.import_module("numpy")
+            if not execution.system.frame_only:
+                from mania.preprocessing.trajectory_sasa import validate_centers
 
-            from mania.preprocessing.trajectory_sasa import validate_centers
-
-            validate_centers(
-                target.positions,
-                environment.positions if environment is not None else np.empty((0, 3)),
-            )
+                runtime.trajectory[observed[0].runtime_frame_index]
+                xyz_float64(target.positions, len(target_keys))
+                if environment is not None:
+                    xyz_float64(environment.positions, len(environment_keys))
+                np = importlib.import_module("numpy")
+                validate_centers(
+                    target.positions,
+                    environment.positions
+                    if environment is not None
+                    else np.empty((0, 3)),
+                )
         except (ValueError, FloatingPointError) as exc:
             raise AtomicEligibilityError(
                 f"SASA selected source/radius/coordinate prerequisite: {exc}"
@@ -2503,14 +3124,19 @@ def execute_rmsf(
     for sample in resolved["samples"]:
         if sample.state != "observed":
             continue
-        resolved["runtime"].trajectory[sample.runtime_frame_index]
-        accumulator.add(
-            resolved["fit"].positions,
-            resolved["evaluation"].positions,
-            source_frame_index=sample.source_frame_index,
-            fit_atoms=atom_keys(resolved["fit"], execution.system.engine),
-            evaluation_atoms=atom_keys(resolved["evaluation"], execution.system.engine),
-        )
+        with _attempt_measurement(
+            execution, "rmsf", sample.runtime_frame_index, row_count=1
+        ):
+            resolved["runtime"].trajectory[sample.runtime_frame_index]
+            accumulator.add(
+                resolved["fit"].positions,
+                resolved["evaluation"].positions,
+                source_frame_index=sample.source_frame_index,
+                fit_atoms=atom_keys(resolved["fit"], execution.system.engine),
+                evaluation_atoms=atom_keys(
+                    resolved["evaluation"], execution.system.engine
+                ),
+            )
     accumulator.values()  # Enforce N and finite numerical completion before publishing.
     assert accumulator.reference is not None
     final_reference_source = (
@@ -2615,27 +3241,33 @@ def execute_sasa(
     for sample in resolved["samples"]:
         counts = None
         if sample.state == "observed":
-            resolved["runtime"].trajectory[sample.runtime_frame_index]
-            if atom_keys(resolved["target"], execution.system.engine) != resolved[
-                "target_keys"
-            ] or (
-                resolved["environment"] is not None
-                and atom_keys(resolved["environment"], execution.system.engine)
-                != resolved["environment_keys"]
+            with _attempt_measurement(
+                execution,
+                "sasa",
+                sample.runtime_frame_index,
+                row_count=len(options.variants),
             ):
-                raise ValueError("SASA ordered atom source correspondence changed")
-            counts = accessibility_counts(
-                resolved["target"].positions,
-                tuple(a.element for a in resolved["target_keys"]),
-                environment=resolved["environment"].positions
-                if resolved["environment"] is not None
-                else None,
-                environment_elements=tuple(
-                    a.element for a in resolved["environment_keys"]
-                ),
-                probe_radius_A=options.probe_radius_A,
-                variants=options.variants,
-            )
+                resolved["runtime"].trajectory[sample.runtime_frame_index]
+                if atom_keys(resolved["target"], execution.system.engine) != resolved[
+                    "target_keys"
+                ] or (
+                    resolved["environment"] is not None
+                    and atom_keys(resolved["environment"], execution.system.engine)
+                    != resolved["environment_keys"]
+                ):
+                    raise ValueError("SASA ordered atom source correspondence changed")
+                counts = accessibility_counts(
+                    resolved["target"].positions,
+                    tuple(a.element for a in resolved["target_keys"]),
+                    environment=resolved["environment"].positions
+                    if resolved["environment"] is not None
+                    else None,
+                    environment_elements=tuple(
+                        a.element for a in resolved["environment_keys"]
+                    ),
+                    probe_radius_A=options.probe_radius_A,
+                    variants=options.variants,
+                )
         for variant in options.variants:
             rows[variant].append(
                 SurfaceCounts(

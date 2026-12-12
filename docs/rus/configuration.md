@@ -1,6 +1,6 @@
 # Справочник конфигурации
 
-Схема UTF-8 YAML — **`mania.run_config.v1`**. YAML задаёт запрос; научные файлы
+Для нативных входов используется **`mania.run_config.v1`**. Для обеих политик времени производного входа NAMD обязательны режим Exploratory и **`mania.run_config.v2`**. YAML задаёт запрос; научные файлы
 предоставляют требуемые конкретным методом подтверждённые источники.
 Начинайте со [скопированного исполняемого примера](quickstart.md#copy), а не
 с выдуманного поля или исторического API конфигурации. Значения ниже относятся
@@ -11,7 +11,7 @@
 
 | Поле | Обязательность / default | Значение |
 | --- | --- | --- |
-| `schema_version` | Обязательный литерал `mania.run_config.v1` | Версионированная закрытая схема |
+| `schema_version` | `mania.run_config.v1` или `mania.run_config.v2` | Версионированная закрытая схема |
 | `project` | Обязательная непустая строка | Научная идентичность проекта |
 | `mode` | `basic` | `basic`, `custom`, `full`, `exploratory` |
 | `systems` | Обязательный непустой упорядоченный список | Входные записи и научные идентичности |
@@ -33,7 +33,7 @@
 парную популяцию. Метки не выводятся из имён папок.
 
 Дополнительные поля: `frames`, `physical_time`, `reference`, `mapping_path`,
-`annotations_path`, `partners_path`, `namd_authority`, `input_binding_path`,
+`annotations_path`, `partners_path`, `namd_authority`, `namd_input` (v2), `input_binding_path`,
 `fasta_path`, `method_overrides`. Их отсутствие допустимо, только когда выбранный
 расчёт в них не нуждается. Одна последовательность не даёт MD-наблюдений.
 
@@ -212,7 +212,7 @@ effective-config. Лишние `path` или `atom_mapping_path` даже со �
 | `reference: {reference_path: ..., sha256: ...}` | `mania.reference.v1`; необязательный SHA файла; полный digest упорядоченного roster проверяется отдельно |
 | `mapping_path` / `annotations_path` | `mania.residue_mapping.v1` / `mania.annotations.v1`; явные химия, пространства имён и полнота |
 | `partners_path` | Переданные топология/метаданные партнёров, компоненты и связь гликана; без угадывания имён остатков |
-| `namd_authority: {elements_path: ..., time_path: ...}` | `mania.namd_atom_type_elements.v1`, `mania.namd_time_authority.v1`; нужны для чтения NAMD, ровно один связанный DCD |
+| `namd_authority: {elements_path: ..., time_path: ...}` | `mania.namd_atom_type_elements.v1`, `mania.namd_time_authority.v1`; нужны для нативных координат NAMD, ровно один связанный DCD |
 | `input_binding_path` / `fasta_path` | Связанные с источником identities/кадры/preparation / необязательное свидетельство последовательности, не автоматический научный источник |
 | `comparisons[]` | `id`, >=2 упорядоченных `members`, `matching_path`, необязательный `annotations_path`; у участника `system_id`, `trajectory_id`, `replica_id` |
 | `replica_groups[]` | `id`, >=1 упорядоченных `members`, `reference_id`, `layer: protein\|lipid\|glycan`, `availability_path`, необязательные `correspondence_path`, `qc_decisions_path`; специальные слои требуют correspondence |
@@ -231,6 +231,10 @@ reference/layer/window передаются, а не выводятся из р�
 точные `role`, `path`, `size_bytes`, `sha256` относительно объявленного корня
 доказательств. Используйте поддерживаемые конструкторы/readers; не выдумывайте
 эти документы. Выбранный профиль может задать политику, но не источники и решения.
+
+Производная система NAMD читает ровно один DCD в расчёте. В `namd_input.derived_topology_path` укажите запись проверки атомов и кадров, в `namd_input.elements_path` — контроль элементов загруженного PSF. При неизвестном времени выберите `namd_input.time.kind: frame_only` и укажите непустую `declaration`. Задайте выборку по кадрам файла. Физическое время остаётся неизвестным. Отсутствие или противоречие необходимых свидетельств блокирует запрос. [Рабочий пример и ограничения](namd-inspection.md#frame-only)
+
+Для проверенной по источникам шкалы задайте `namd_input.time.kind: verified_segments` и `lineage_path`. Выберите один селектор, `frames` или `physical_time`. У второго можно задать физические окна. [Полная конфигурация и миграция](namd-inspection.md#verified-segments)
 
 <a id="output"></a>
 ## Настройки вывода и воспроизводимости
@@ -260,7 +264,7 @@ aliases, YAML merge keys, BOM, конкурирующие selectors и непо�
 <a id="rmsf-sasa"></a>
 ## Запросы RMSF и SASA в этом снимке
 
-Дополнения сохраняют единственную схему `mania.run_config.v1`. Ниже дан
+Эти параметры методов общие для обеих схем конфигурации. Ниже дан
 **фрагмент methods** для полной конфигурации в независимой рабочей папке
 с явными идентичностями, пригодными входами и отдельным `output.root`.
 Соберите и установите этот публичный снимок по [Быстрому старту](quickstart.md);
@@ -350,8 +354,7 @@ methods:
 целые, например **1, 2, 10**. Поле
 `systems[].method_overrides.sasa.frame_stride` имеет приоритет над глобальным
 по прежним правилам merge. Ноль, отрицательные, строки, float (включая 10.0), bool
-и null отвергаются. Нет скрытого ограничения/округления и новой YAML-схемы:
-только `mania.run_config.v1`. Этот снимок поддерживает настройку; первоначальный публичный снимок 0.2.0 её не поддерживал.
+и null отвергаются. Для v1 и v2 действует одно правило шага. Этот снимок поддерживает настройку; первоначальный публичный снимок 0.2.0 её не поддерживал.
 
 Сначала MANIA строит прежнюю упорядоченную **общую запрошенную выборку G** через
 `frames` или source-bound физическое время. Затем SASA выбирает **позиции**
@@ -382,7 +385,7 @@ Custom/Exploratory применяют его только к явному SASA. 
 config; для неявных Full presets — также в посистемных комментариях effective
 config, без превращения preset в явный запрос.
 
-B-01 исправлен в этом снимке: подлинные абсолютные topology/trajectory
+Абсолютные пути к топологии и траектории
 могут находиться вне папки YAML. Подлинные NAMD element/time JSON также могут быть
 вне корня prepared input binding. Каждый объявленный источник отдельно связан
 с точными role, identity и SHA256; нет общего `/` root, symlink, traversal,

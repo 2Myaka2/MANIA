@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from mania.preprocessing.input_manifest import TrajectoryInputConfig
+
+if TYPE_CHECKING:
+    from mania.preprocessing.namd_runtime import FrameOnlyBindings
 
 
 @dataclass(frozen=True)
@@ -95,6 +98,7 @@ class PreprocessingConditionRuntime:
     runtime_type: str
     topology_path: Path
     trajectory_paths: tuple[Path, ...]
+    frame_bindings: FrameOnlyBindings | None = None
 
     def to_dict(self) -> dict[str, object]:
         """Return runtime metadata without serializing the runtime object."""

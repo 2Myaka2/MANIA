@@ -3,12 +3,16 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fractions import Fraction
 from math import isfinite
 from pathlib import PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
+    from mania.canonical_reference import InputIdentity
+    from mania.run_config import Frames, PhysicalTime, RunConfig
+    from mania.run_summary import ArtifactReference
     from mania.scientific_qualification import ScientificQualificationV1
 
 from mania.software_identity import SoftwareIdentity
@@ -199,6 +203,47 @@ class EffectiveFrameSampling:
         }
 
 
+def observed_sampling(
+    source_frame_count: int | None,
+    observed: list[tuple[int, float | None]] | tuple[tuple[int, float | None], ...],
+    *,
+    exact_times_ps: tuple[str, ...] | None = None,
+) -> EffectiveFrameSampling | None:
+    """Summarize actual observations, using verified exact times for cadence."""
+    if not observed:
+        return None
+    times = [time for _, time in observed]
+    spacing_times = (
+        [
+            Fraction(exact_times_ps[index]) if time is not None else None
+            for index, time in observed
+        ]
+        if exact_times_ps is not None
+        else times
+    )
+    differences = [
+        b - a
+        for a, b in zip(spacing_times, spacing_times[1:], strict=False)
+        if a is not None and b is not None
+    ]
+    available = len(observed) > 1 and len(differences) == len(observed) - 1
+    uniform = (
+        available
+        and differences[0] > 0
+        and all(delta == differences[0] for delta in differences)
+    )
+    return EffectiveFrameSampling(
+        source_frame_count,
+        len(observed),
+        observed[0][0],
+        observed[-1][0],
+        times[0],
+        times[-1],
+        "uniform" if uniform else "non_uniform" if available else "unavailable",
+        float(differences[0]) if uniform else None,
+    )
+
+
 @dataclass(frozen=True)
 class ConditionSamplingProvenance:
     """Requested and, when available, observed sampling for one condition."""
@@ -222,6 +267,89 @@ class ConditionSamplingProvenance:
             "requested": self.requested.to_dict(),
             "effective": None if self.effective is None else self.effective.to_dict(),
         }
+
+
+@dataclass(frozen=True)
+class InputSamplingProvenance:
+    """Frame selection of one started input in a per-input passport."""
+
+    input_identity: "InputIdentity"
+    condition: str
+    requested: "Frames"
+    effective: EffectiveFrameSampling | None
+
+    def __post_init__(self) -> None:
+        from mania.canonical_reference import InputIdentity
+        from mania.run_config import Frames
+
+        _require_text(self.condition, "condition")
+        if not isinstance(self.input_identity, InputIdentity) or not isinstance(
+            self.requested, Frames
+        ):
+            raise ValueError("An input identity and bound frame selector are required")
+        if self.effective is not None and not isinstance(
+            self.effective, EffectiveFrameSampling
+        ):
+            raise ValueError("effective must be EffectiveFrameSampling or None")
+
+    def to_dict(self) -> dict[str, object]:
+        frames = self.requested
+        return {
+            "input_identity": self.input_identity.to_dict(),
+            "condition": self.condition,
+            "requested": (
+                {"indexes": list(frames.indexes)}
+                if frames.indexes is not None
+                else frames.model_dump(mode="json", exclude={"indexes"})
+            ),
+            "effective": None if self.effective is None else self.effective.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class PhysicalInputSamplingProvenance:
+    """Physical selector of one started input, independent of its observations."""
+
+    input_identity: "InputIdentity"
+    condition: str
+    requested: "PhysicalTime"
+    effective: EffectiveFrameSampling | None
+
+    def __post_init__(self) -> None:
+        from mania.canonical_reference import InputIdentity
+        from mania.run_config import PhysicalTime
+
+        _require_text(self.condition, "condition")
+        if not isinstance(self.input_identity, InputIdentity) or not isinstance(
+            self.requested, PhysicalTime
+        ):
+            raise ValueError(
+                "An input identity and bound physical selector are required"
+            )
+        if self.effective is not None and not isinstance(
+            self.effective, EffectiveFrameSampling
+        ):
+            raise ValueError("effective must be EffectiveFrameSampling or None")
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "input_identity": self.input_identity.to_dict(),
+            "condition": self.condition,
+            "requested": {
+                "physical_time": self.requested.model_dump(
+                    mode="json", exclude_none=True
+                )
+            },
+            "effective": None if self.effective is None else self.effective.to_dict(),
+        }
+
+
+def uses_time_aware_provenance(config: "RunConfig") -> bool:
+    return config.schema_version == "mania.run_config.v2" and any(
+        system.physical_time is not None
+        or (system.namd_input is not None and not system.frame_only)
+        for system in config.systems
+    )
 
 
 @dataclass(frozen=True)
@@ -293,7 +421,12 @@ class RunProvenance:
     command: tuple[str, ...]
     resolved_configuration: Mapping[str, object]
     conditions: tuple[str, ...]
-    sampling_by_condition: tuple[ConditionSamplingProvenance, ...] = ()
+    sampling_by_condition: tuple[
+        ConditionSamplingProvenance
+        | InputSamplingProvenance
+        | PhysicalInputSamplingProvenance,
+        ...,
+    ] = ()
     artifact_references: tuple[PortableArtifactReference, ...] = ()
     issues: tuple[RunProvenanceIssue, ...] = ()
     schema_version: str = field(default=RUN_PROVENANCE_SCHEMA_VERSION, init=False)
@@ -321,16 +454,7 @@ class RunProvenance:
             _require_text(condition, "condition")
         if len(set(self.conditions)) != len(self.conditions):
             raise ValueError("conditions must be unique")
-        _require_tuple(
-            self.sampling_by_condition,
-            "sampling_by_condition",
-            ConditionSamplingProvenance,
-        )
-        sampling_names = [record.condition for record in self.sampling_by_condition]
-        if len(set(sampling_names)) != len(sampling_names):
-            raise ValueError("sampling condition names must be unique")
-        if any(name not in self.conditions for name in sampling_names):
-            raise ValueError("sampling condition must appear in conditions")
+        self._validate_sampling()
         _require_tuple(
             self.artifact_references, "artifact_references", PortableArtifactReference
         )
@@ -352,6 +476,18 @@ class RunProvenance:
             "resolved_configuration",
             _freeze_json(self.resolved_configuration, set()),
         )
+
+    def _validate_sampling(self) -> None:
+        _require_tuple(
+            self.sampling_by_condition,
+            "sampling_by_condition",
+            ConditionSamplingProvenance,
+        )
+        names = [record.condition for record in self.sampling_by_condition]
+        if len(set(names)) != len(names):
+            raise ValueError("sampling condition names must be unique")
+        if any(name not in self.conditions for name in names):
+            raise ValueError("sampling condition must appear in conditions")
 
     def to_dict(self) -> dict[str, object]:
         """Return independent JSON data in contract order, with UTC microseconds."""
@@ -416,8 +552,21 @@ class ExploratoryRunProvenance(RunProvenance):
         config = RunConfig.model_validate_json(
             json.dumps(_thaw_json(self.resolved_configuration))
         )
-        if self.workflow != "mania.run" or config.mode != "exploratory":
-            raise ValueError("Provenance v0.2 requires exploratory mania.run")
+        expected = (
+            "mania.run_config.v2"
+            if self.schema_version
+            in (
+                "mania.run_provenance.v0.3",
+                "mania.run_provenance.v0.4",
+            )
+            else "mania.run_config.v1"
+        )
+        if (
+            self.workflow != "mania.run"
+            or config.mode != "exploratory"
+            or config.schema_version != expected
+        ):
+            raise ValueError("Exploratory provenance/config schema differs")
         if tuple(
             s.input_identity for s in self.scientific_qualification.source_scopes
         ) != tuple(s.identity(config.project) for s in config.systems):
@@ -429,3 +578,86 @@ class ExploratoryRunProvenance(RunProvenance):
             mode="json"
         )
         return result
+
+
+@dataclass(frozen=True)
+class _PerInputRunProvenance(ExploratoryRunProvenance):
+    """Bindings shared by the two per-input provenance records."""
+
+    frame_evidence: tuple["ArtifactReference", ...] = field(kw_only=True)
+    sampling_by_condition: tuple[
+        InputSamplingProvenance | PhysicalInputSamplingProvenance, ...
+    ] = ()
+
+    def _validate_sampling(self) -> None:
+        samples = self.sampling_by_condition
+        if (
+            tuple(dict.fromkeys(sample.condition for sample in samples))
+            != self.conditions
+        ):
+            raise ValueError("Sampling conditions differ from started inputs")
+
+    def __post_init__(self) -> None:
+        from mania.run_summary import validate_frame_references
+
+        super().__post_init__()
+        started = self.scientific_qualification.source_scopes[
+            : len(self.sampling_by_condition)
+        ]
+        if tuple(s.input_identity for s in self.sampling_by_condition) != tuple(
+            scope.input_identity for scope in started
+        ):
+            raise ValueError("Sampling identities differ from started inputs")
+        if tuple(
+            (ref.role, ref.path)
+            for ref in validate_frame_references(
+                self.frame_evidence,
+                verified_segments=self.schema_version == "mania.run_provenance.v0.4",
+            )
+        ) != tuple(
+            (ref.role, ref.path)
+            for ref in self.artifact_references
+            if ref.role == "frame_evidence"
+        ):
+            raise ValueError("Provenance frame evidence ownership differs")
+
+    def to_dict(self) -> dict[str, object]:
+        result = super().to_dict()
+        result["frame_evidence"] = [
+            ref.model_dump(mode="json") for ref in self.frame_evidence
+        ]
+        return result
+
+
+@dataclass(frozen=True)
+class FrameOnlyRunProvenance(_PerInputRunProvenance):
+    """Provenance for configured frame-only runs, including unobserved inputs."""
+
+    sampling_by_condition: tuple[InputSamplingProvenance, ...] = ()
+    schema_version: str = field(default="mania.run_provenance.v0.3", init=False)
+
+    def _validate_sampling(self) -> None:
+        _require_tuple(
+            self.sampling_by_condition, "sampling_by_condition", InputSamplingProvenance
+        )
+        super()._validate_sampling()
+
+
+@dataclass(frozen=True)
+class TimeAwareRunProvenance(_PerInputRunProvenance):
+    """Provenance for v2 runs with a physical selector or verified derived axis."""
+
+    schema_version: str = field(default="mania.run_provenance.v0.4", init=False)
+
+    def _validate_sampling(self) -> None:
+        samples = self.sampling_by_condition
+        if not isinstance(samples, tuple) or not all(
+            isinstance(
+                sample, (InputSamplingProvenance, PhysicalInputSamplingProvenance)
+            )
+            for sample in samples
+        ):
+            raise ValueError(
+                "sampling_by_condition requires per-input sampling records"
+            )
+        super()._validate_sampling()

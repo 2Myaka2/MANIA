@@ -376,8 +376,28 @@ def _write_contact_pair_aggregates_csv(
     output_path: str | Path,
     *,
     include_failed_frames: bool = False,
+    require_complete_population: bool = False,
 ) -> PreprocessingContactEdgesCsvWriteResult:
     """Write ordered aggregate contact-pair rows to a UTF-8 CSV file."""
+    return _write_contact_aggregates(
+        contacts_result,
+        output_path,
+        include_failed_frames=include_failed_frames,
+        require_complete_population=require_complete_population,
+    )
+
+
+def _write_contact_aggregates(
+    contacts_result: (
+        PreprocessingManifestContactsResult
+        | PreprocessingConditionContactsResult
+    ),
+    output_path: str | Path,
+    *,
+    include_failed_frames: bool,
+    require_complete_population: bool,
+    raise_on_write_error: bool = False,
+) -> PreprocessingContactEdgesCsvWriteResult:
     path, path_issue = _aggregate_output_path(output_path)
     if path_issue is not None:
         return _aggregate_result(
@@ -397,6 +417,21 @@ def _write_contact_pair_aggregates_csv(
         )
 
     condition_count = len(condition_results)
+    if require_complete_population and any(
+        not result.passed or not result.frame_results for result in condition_results
+    ):
+        return _aggregate_result(
+            path,
+            passed=False,
+            condition_count=condition_count,
+            issues=(
+                PreprocessingContactEdgesCsvWriteIssue(
+                    kind="condition_result_failed",
+                    field="condition_results",
+                    message="Contact aggregate requires the complete frame population.",
+                ),
+            ),
+        )
     frame_count = sum(
         condition_result.frame_count
         for condition_result in condition_results
@@ -451,6 +486,7 @@ def _write_contact_pair_aggregates_csv(
         path,
         rows,
         include_edge_type=include_edge_type,
+        raise_on_write_error=raise_on_write_error,
     )
     if write_issue is not None:
         return _aggregate_result(
@@ -936,6 +972,7 @@ def _write_aggregate_rows(
     rows: list[tuple[str, ...]],
     *,
     include_edge_type: bool,
+    raise_on_write_error: bool,
 ) -> PreprocessingContactEdgesCsvWriteIssue | None:
     temporary_path: Path | None = None
     try:
@@ -960,6 +997,8 @@ def _write_aggregate_rows(
     except (OSError, csv.Error):
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
+        if raise_on_write_error:
+            raise
         return PreprocessingContactEdgesCsvWriteIssue(
             kind="write_error",
             field="output_path",

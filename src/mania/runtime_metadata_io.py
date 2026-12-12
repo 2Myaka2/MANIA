@@ -9,12 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from mania.runtime_metadata import (
+    FRAME_RUNTIME_METADATA_SCHEMA_VERSION,
     RUNTIME_METADATA_FILENAME,
     RUNTIME_METADATA_KIND,
     RUNTIME_METADATA_SCHEMA_VERSION,
+    FrameOnlyRuntimeMetadata,
     RuntimeEnvironment,
     RuntimeMetadata,
     RuntimePerformance,
+    VerifiedRuntimeMetadata,
 )
 
 
@@ -71,13 +74,20 @@ def read_runtime_metadata(path: str | Path) -> RuntimeMetadata:
         ) from None
     if not isinstance(data, dict):
         raise RuntimeMetadataReadError("Runtime metadata root must be a JSON object.")
-    if data.get("schema_version") != RUNTIME_METADATA_SCHEMA_VERSION:
+    models: dict[str, type[RuntimeMetadata]] = {
+        RUNTIME_METADATA_SCHEMA_VERSION: RuntimeMetadata,
+        FRAME_RUNTIME_METADATA_SCHEMA_VERSION: FrameOnlyRuntimeMetadata,
+        "mania.runtime_metadata.v0.3": VerifiedRuntimeMetadata,
+    }
+    schema = data.get("schema_version")
+    if not isinstance(schema, str) or schema not in models:
         raise RuntimeMetadataReadError("Unsupported runtime metadata schema_version.")
     if data.get("kind") != RUNTIME_METADATA_KIND:
         raise RuntimeMetadataReadError("Unsupported runtime metadata kind.")
     try:
-        values = _fields(data, RuntimeMetadata)
-        for item in fields(RuntimeMetadata):
+        model = models[schema]
+        values = _fields(data, model)
+        for item in fields(model):
             if not item.init:
                 actual = values.pop(item.name)
                 if type(actual) is not type(item.default) or actual != item.default:
@@ -88,7 +98,14 @@ def read_runtime_metadata(path: str | Path) -> RuntimeMetadata:
         values["performance"] = RuntimePerformance(
             **_fields(values["performance"], RuntimePerformance)
         )
-        return RuntimeMetadata(**values)
+        if issubclass(model, FrameOnlyRuntimeMetadata):
+            from mania.run_summary import decode_frame_references
+
+            values["frame_evidence"] = decode_frame_references(
+                values["frame_evidence"],
+                verified_segments=model is VerifiedRuntimeMetadata,
+            )
+        return model(**values)
     except (TypeError, ValueError, OverflowError, RecursionError):
         raise RuntimeMetadataReadError("Invalid runtime metadata fields.") from None
 
@@ -135,7 +152,7 @@ def write_runtime_metadata(
     overwrite: bool = False,
 ) -> RuntimeMetadataWriteResult:
     """Publish complete UTF-8 JSON atomically, without inspecting artifacts."""
-    if type(metadata) is not RuntimeMetadata:
+    if type(metadata) not in (RuntimeMetadata, FrameOnlyRuntimeMetadata):
         raise ValueError("metadata must be RuntimeMetadata")
     if type(overwrite) is not bool:
         raise ValueError("overwrite must be a bool")

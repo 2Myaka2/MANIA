@@ -279,6 +279,12 @@ def collect_runtime_physical_time_source_frames(
         raise PreprocessingPhysicalTimeExecutionError("A loaded condition is required.")
     assert condition.runtime is not None
     try:
+        bindings = condition.runtime.frame_bindings
+        if bindings is not None and bindings.lineage is not None:
+            return tuple(
+                PhysicalTimeSourceFrame(frame.file_index, float(frame.time_ps))
+                for frame in bindings.lineage.frames
+            )
         trajectory = cast(
             Iterable[object],
             getattr(condition.runtime.runtime_object, "trajectory", None),

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import os
+import secrets
 import stat
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from mania.canonical_reference import InputIdentity
-from mania.run_config import RunPreflightError
+from mania.run_config import RunPreflightError, _path
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,48 @@ def require_input_file(path: Path) -> Path:
     return safe
 
 
+def require_input_files(paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    """Admit each path, rejecting hard-link aliases of distinct names."""
+    inodes: dict[tuple[int, int], Path] = {}
+    for path in paths:
+        bound = require_input_file(path)
+        state = bound.stat()
+        key = (state.st_dev, state.st_ino)
+        if key in inodes and inodes[key] != bound:
+            raise RunPreflightError(f"Aliased input paths: {inodes[key]} and {bound}")
+        inodes[key] = bound
+    return tuple(inodes.values())
+
+
+def require_bounded_authority_file(
+    path: Path, trajectories: tuple[Path, ...] = ()
+) -> None:
+    """Reject trajectory bytes in a planning authority role before any full read."""
+    require_input_files((*trajectories, path))
+    with path.open("rb") as stream:
+        prefix = stream.read(8)
+    if (
+        path in trajectories
+        or path.suffix.lower() in {".dcd", ".xtc", ".trr"}
+        or (prefix[4:8] in (b"CORD", b"VELD"))
+    ):
+        raise RunPreflightError("A trajectory aliases a bounded scientific authority")
+
+
+def _check_output_location(
+    base: Path, inputs: tuple[Path, ...], protected_roots: tuple[Path, ...]
+) -> None:
+    for source in (
+        *inputs,
+        *protected_roots,
+        *protected_product_roots(),
+        *_source_roots(base),
+    ):
+        bound = safe_absolute(source)
+        if base.is_relative_to(bound) or bound.is_relative_to(base):
+            raise RunPreflightError(f"Output overlaps input/protected path: {bound}")
+
+
 def validate_output_root(
     root: Path,
     *,
@@ -87,15 +131,7 @@ def validate_output_root(
     This check does not delete, create, resume or scientifically approve a run.
     """
     base = safe_absolute(root)
-    for source in (
-        *inputs,
-        *protected_roots,
-        *protected_product_roots(),
-        *_source_roots(base),
-    ):
-        bound = safe_absolute(source)
-        if base.is_relative_to(bound) or bound.is_relative_to(base):
-            raise RunPreflightError(f"Output overlaps input/protected path: {bound}")
+    _check_output_location(base, inputs, protected_roots)
     if not base.exists():
         return ()
     if not base.is_dir():
@@ -213,3 +249,71 @@ def protected_product_roots() -> tuple[Path, ...]:
     """
     package = Path(__file__).resolve().parent
     return (package, *_source_roots(package), *_additional_protected_roots())
+
+
+def evidence_path(path: Path, *, inputs: tuple[Path, ...] = ()) -> Path:
+    """Admit an independent preparation record outside product and owned run roots."""
+    target = safe_absolute(_path(path).absolute())
+    bound = tuple(safe_absolute(_path(item).absolute()) for item in inputs)
+    _check_output_location(target, bound, ())
+    markers = ("provenance/artifact_inventory.json", "provenance/run_provenance.json")
+    if any(
+        os.path.lexists(parent / marker)
+        for parent in target.parents
+        for marker in markers
+    ):
+        raise RunPreflightError("Evidence path is within a MANIA-owned run directory")
+    return target
+
+
+def publish_new_evidence(
+    path: Path,
+    text: str,
+    *,
+    inputs: tuple[Path, ...],
+    before_publish: Callable[[], None] | None = None,
+) -> None:
+    """Publish one complete, create-only evidence file in an existing directory."""
+    target = evidence_path(path, inputs=inputs)
+    if target.exists():
+        raise FileExistsError("Evidence destination already exists")
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        name = f".mania-{secrets.token_hex(16)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(name, flags, 0o600, dir_fd=directory)
+        created = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+                stream.write(text)
+                stream.flush()
+                complete = os.fstat(fd)
+                if before_publish is not None:
+                    before_publish()
+                evidence_path(target, inputs=inputs)
+                if not os.path.samestat(target.parent.stat(), os.fstat(directory)):
+                    raise RunPreflightError("Evidence output directory changed")
+                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if not os.path.samestat(complete, current) or (
+                    complete.st_size,
+                    complete.st_mtime_ns,
+                    complete.st_ctime_ns,
+                ) != (current.st_size, current.st_mtime_ns, current.st_ctime_ns):
+                    raise RunPreflightError("Evidence temporary file changed")
+                os.link(
+                    name,
+                    target.name,
+                    src_dir_fd=directory,
+                    dst_dir_fd=directory,
+                    follow_symlinks=False,
+                )
+        finally:
+            try:
+                remaining = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if os.path.samestat(created, remaining):
+                    os.unlink(name, dir_fd=directory)
+    finally:
+        os.close(directory)

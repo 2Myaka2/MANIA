@@ -16,6 +16,17 @@ Every form also works as `python -I -B -m mania ...` using the actual installed
 interpreter. `mania run --help` and `mania artifacts validate --help` show their
 supported arguments. The public CLI has no expert aliases or WANIA commands.
 
+## Inspect or prepare NAMD evidence
+
+| Command | What to read or supply |
+| --- | --- |
+| `mania inspect --engine namd --psf INPUT.psf --dcd INPUT.dcd --format json` | Reads the files independently. Check `run_readiness` and `issues` even on exit 0. A partial inspection returns 2. Add `--preflight` for exit 3 on blocked readiness. Here `--verify-derived` requires `--derived-record`. |
+| `mania inspect --config RUN.yaml --preflight --format json` | Checks a complete request with an explicit derived input. An admitted bounded check reports `coordinate_proof: deferred`. A blocked request exits 3 even without `--preflight`. |
+| `mania inspect --config RUN.yaml --verify-derived --format json` | Reopens the bound sources, checks hashes and compares every exported coordinate slot. Inspect `outcome`, `verification` and each input’s `coordinate_proof`. Execution requires this proof even if bounded planning succeeded. |
+| `mania prepare-segments` followed by `mania prepare-order` | First verify original writes and the checkpoint chain. Then verify the atom and frame export against that lineage. Each command writes a new evidence file. |
+
+Use either a config or individual source arguments. Combining `--config` with `--psf`, `--dcd`, `--method`, `--source-root` or another individual role is a usage error (exit 2). `--preflight` and `--verify-derived` can be combined. Preparation returns 0 on success, 3 on an evidence or destination error, and 2 for invalid CLI syntax. Cancellation returns 130. [Diagnostic walkthrough](namd-inspection.md#synthetic) · [Complete preparation commands and relocation](namd-inspection.md#verified-segments)
+
 <a id="dry-run"></a>
 ## Dry-run is a plan
 
@@ -24,11 +35,11 @@ supported arguments. The public CLI has no expert aliases or WANIA commands.
 | `--config PATH` | Required strict YAML; inputs and outputs bind to its directory |
 | `--dry-run` | Read-only bounded checks and human-readable text by default |
 | `--dry-run --format text` | Explicit human text, same default presentation |
-| `--dry-run --format json` | Full `mania.run_plan.v1` JSON on stdout |
+| `--dry-run --format json` | Complete plan on stdout. Native inputs use `mania.run_plan.v1`, frame-only uses v2, and verified segments use v3. |
 | `artifacts validate --root PATH` | Validate an explicit existing result root |
 
-`--format json` requires `--dry-run`; using it for execution exits **2** before
-calculation. It is not a scientific-output-format setting. There is no CLI method
+For `mania run`, `--format json` requires `--dry-run`; using it for execution exits **2** before
+calculation. It is not a scientific-output-format setting. For execution there is no CLI method
 selector, frame selector, overwrite switch or automatic resume; those supported
 settings belong in YAML. JSON plans can be redirected to an independent file
 outside the MANIA source checkout. Exploratory JSON warnings go to stderr, preserving JSON stdout.

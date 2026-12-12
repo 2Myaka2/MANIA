@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import BeforeValidator, field_validator, model_validator
 
@@ -25,6 +26,41 @@ class ArtifactReference(RunModel):
         from mania.input_binding import portable_path
 
         return portable_path(value)
+
+
+def validate_frame_references(
+    references: tuple[ArtifactReference, ...],
+    *,
+    verified_segments: bool = False,
+) -> tuple[ArtifactReference, ...]:
+    if not isinstance(references, tuple) or any(
+        type(ref) is not ArtifactReference
+        or ref.role != "frame_evidence"
+        or (
+            ref.schema_version != "mania.frame_evidence.v1"
+            and not (
+                verified_segments and ref.schema_version == "mania.frame_evidence.v2"
+            )
+        )
+        or ref.sha256 is None
+        for ref in references
+    ):
+        raise ValueError("Frame evidence requires exact artifact references and SHA256")
+    if len({ref.path for ref in references}) != len(references):
+        raise ValueError("Duplicate frame evidence path")
+    return references
+
+
+def decode_frame_references(
+    payload: object, *, verified_segments: bool = False
+) -> tuple[ArtifactReference, ...]:
+    if not isinstance(payload, list):
+        raise ValueError("Frame evidence references require a JSON array")
+    refs = tuple(
+        ArtifactReference.model_validate_json(json.dumps(item, allow_nan=False))
+        for item in payload
+    )
+    return validate_frame_references(refs, verified_segments=verified_segments)
 
 
 class RunSummary(RunModel):
@@ -97,6 +133,27 @@ class ExploratoryRunSummary(RunModel):
         ):
             raise ValueError("Summary qualification contains an unowned artifact")
         return self
+
+
+class FrameOnlyRunSummary(ExploratoryRunSummary):
+    _verified_segments: ClassVar[bool] = False
+    schema_version: Literal["mania.run_summary.v3"] = "mania.run_summary.v3"  # type: ignore[assignment]
+    frame_evidence: Annotated[tuple[ArtifactReference, ...], BeforeValidator(_ordered)]
+
+    @model_validator(mode="after")
+    def _frame_binding(self) -> FrameOnlyRunSummary:
+        if validate_frame_references(
+            self.frame_evidence, verified_segments=self._verified_segments
+        ) != tuple(
+            ref for ref in self.artifact_references if ref.role == "frame_evidence"
+        ):
+            raise ValueError("Summary frame evidence differs from its owned references")
+        return self
+
+
+class VerifiedRunSummary(FrameOnlyRunSummary):
+    schema_version: Literal["mania.run_summary.v4"] = "mania.run_summary.v4"  # type: ignore[assignment]
+    _verified_segments: ClassVar[bool] = True
 
 
 def overall_status(

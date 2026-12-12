@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TextIO
 
 if TYPE_CHECKING:
+    from mania.preprocessing.namd_runtime import InputInspection
     from mania.run_config import Frames, System
     from mania.run_plan import RunPlan
     from mania.workflow import RunResult
@@ -20,6 +21,66 @@ SUCCESS = {"completed", "completed_with_skips"}
 def text(value: object) -> str:
     """Keep configuration labels and paths on plain, safe terminal lines."""
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(value))
+
+
+def format_inspection(observation: InputInspection) -> str:
+    """Render the same observations, blockers and next steps as the JSON view."""
+    lines = [
+        f"NAMD inspection {observation.outcome} | "
+        f"run readiness {observation.run_readiness}",
+    ]
+    for file in (observation.psf, observation.dcd):
+        lines.append(
+            f"{file.role} {file.locator} | format {file.format} | "
+            f"reader {file.reader} {file.reader_version} | atoms {file.atom_count}"
+        )
+    dcd = observation.dcd
+    lines.append(
+        f"DCD frames {dcd.frame_count} | "
+        f"reader spacing (diagnostic ps) {dcd.reader_dt_ps}"
+    )
+    if dcd.raw_header is not None:
+        lines.append("Raw DCD header  " + dcd.raw_header.model_dump_json())
+    for sample in dcd.reader_times:
+        lines.append(
+            f"  diagnostic frame {sample.frame} | reader time {sample.time_ps} ps"
+        )
+    for selection in observation.selections:
+        lines.append(
+            f"Selection {selection.expression!r} | "
+            f"{selection.atom_count} atoms | {selection.reason}"
+        )
+    for label in (
+        "topology",
+        "coordinate_order",
+        "chemistry",
+        "frame_lineage",
+        "physical_time",
+        "pbc",
+    ):
+        evidence = getattr(observation, label)
+        lines.append(f"{label}  {evidence.status} | {evidence.reason}")
+    lines.append(
+        "Exact PSF type counts  " + json.dumps(observation.psf.used_type_counts)
+    )
+    for item in observation.chemistry.types:
+        lines.append("  " + item.model_dump_json())
+    if observation.physical_time.first_ps is not None:
+        lines.append(
+            f"Scientific time (ps) | first {observation.physical_time.first_ps}"
+            f" | last {observation.physical_time.last_ps}"
+        )
+    for issue in observation.issues:
+        lines.append(
+            f"[{issue.code}] {issue.severity} | {issue.role} {issue.locator} | "
+            f"{issue.cause} | {issue.action}"
+        )
+    for method in observation.methods:
+        required = ", ".join(method.prerequisites) or "none"
+        lines.append(f"Method {method.method_id} | prerequisites {required}")
+        lines.extend(f"  blocked  {reason}" for reason in method.blockers)
+        lines.extend(f"  deferred  {reason}" for reason in method.deferred_checks)
+    return "\n".join(text(line) for line in lines)
 
 
 def identity_key(value: Any) -> str:
@@ -81,6 +142,13 @@ def format_plan(plan: RunPlan) -> str:
     by_identity: dict[str, list[Any]] = {}
     for method in plan.methods:
         by_identity.setdefault(identity_key(method.identity), []).append(method)
+    derived = {
+        identity_key(entry.input_identity): entry
+        for entry in (
+            *(plan.frame_only_inputs or ()),
+            *(plan.verified_segment_inputs or ()),
+        )
+    }
     lines = [f"MANIA dry-run: {text(plan.project)} | mode: {plan.mode}"]
     for position, system in zip(plan.path_identity_map, config.systems, strict=True):
         lines.extend(
@@ -89,17 +157,34 @@ def format_plan(plan: RunPlan) -> str:
                 f"{text(system.replica_id)} | engine: {system.engine}",
                 f"  Topology: {text(system.topology)}",
                 *(f"  Trajectory: {text(p)}" for p in system.trajectories),
-                f"  Frames requested: {frame_request(system.frames)}",
+                *(
+                    [f"  Frames requested: {frame_request(system.frames)}"]
+                    if system.physical_time is None
+                    else []
+                ),
             ]
         )
         if system.physical_time is not None:
             p = system.physical_time
             lines.append(
                 f"  Physical-time request: {p.production_start_ns}.."
-                f"{p.production_end_ns} ns, stride {p.frame_stride_ps} ps; "
-                "selected source frame count unknown"
+                f"{p.production_end_ns} ns, stride {p.frame_stride_ps} ps"
             )
-        lines.append("  Actual frame availability is checked during execution.")
+        selection = derived.get(identity_key(position.input_identity))
+        if selection is None:
+            lines.append("  Actual frame availability is checked during execution.")
+        elif system.verified_segments:
+            lines.append(
+                f"  Verified segments policy: {len(selection.selected_indexes)} "
+                f"selected of {selection.available_frames} mapped DCD frames. "
+                "The plan defers full coordinate proof."
+            )
+        else:
+            lines.append(
+                f"  Frame-only: {len(selection.selected_indexes)} selected file frames "
+                f"out of {selection.available_frames} in the DCD header. "
+                "Physical time unavailable."
+            )
         for method in by_identity[identity_key(position.input_identity)]:
             if method.status == "not_requested":
                 continue

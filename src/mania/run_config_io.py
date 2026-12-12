@@ -12,7 +12,9 @@ from yaml.nodes import MappingNode, Node
 
 from mania.output_paths import (
     protected_product_roots,
+    require_bounded_authority_file,
     require_input_file,
+    require_input_files,
     validate_output_root,
 )
 from mania.run_config import RunConfig, RunConfigError, RunPreflightError, _path
@@ -58,6 +60,10 @@ def _bind(value: Any, base: Path) -> Any:
         return {
             name: _bind(getattr(value, name), base) for name in value.model_fields_set
         }
+    if isinstance(value, dict):
+        return {key: _bind(item, base) for key, item in value.items()}
+    if type(value) is list:
+        return [_bind(item, base) for item in value]
     if type(value) is tuple:
         return tuple(_bind(item, base) for item in value)
     return value
@@ -72,6 +78,28 @@ def _paths(value: object) -> Iterator[Path]:
     elif type(value) is tuple:
         for item in value:
             yield from _paths(item)
+
+
+def _reject_frame_only_role_aliases(config: RunConfig) -> None:
+    if config.schema_version != "mania.run_config.v2":
+        return
+    trajectories = {p for system in config.systems for p in system.trajectories}
+    authority_paths = dict.fromkeys(
+        path
+        for model, skip in (
+            (config, ("systems", "output")),
+            *((system, ("trajectories",)) for system in config.systems),
+        )
+        for field in type(model).model_fields
+        if field not in skip
+        for path in _paths(getattr(model, field))
+    )
+    if trajectories.intersection(authority_paths):
+        raise RunPreflightError(
+            "A trajectory aliases a non-trajectory configuration role"
+        )
+    for path in authority_paths:
+        require_bounded_authority_file(path)
 
 
 def load_run_config(path: str | Path) -> RunConfig:
@@ -120,14 +148,8 @@ def load_run_config(path: str | Path) -> RunConfig:
         if name != "output"
         for p in _paths(getattr(config, name))
     )
-    inodes: dict[tuple[int, int], Path] = {}
-    for input_path in (*inputs, source):
-        bound = require_input_file(input_path)
-        state = bound.stat()
-        key = (state.st_dev, state.st_ino)
-        if key in inodes and inodes[key] != bound:
-            raise RunPreflightError(f"Aliased input paths: {inodes[key]} and {bound}")
-        inodes[key] = bound
+    require_input_files((*inputs, source))
+    _reject_frame_only_role_aliases(config)
     from mania.artifact_inventory_io import stream_file_sha256
 
     for system in config.systems:

@@ -34,7 +34,7 @@ profile outputs currently use `profiles/p0001`, not a generic `profiles/napi2b` 
 | File | Read it for |
 | --- | --- |
 | `effective_config.yaml` | Bound paths and effective output/configuration settings, including necessary retention; method defaults are also resolved in the plan's method records |
-| `run_plan.json` | `mania.run_plan.v1`: input identities, path mapping, method prerequisites/options/statuses, selected profiles, expected roles and unverified conditions |
+| `run_plan.json` | Native v1, frame-only v2 or verified-segment v3. Input identities, path mapping, method prerequisites/options/statuses, selected profiles, expected roles and unverified conditions |
 | `summary.json` | Run ID/mode/status, actual `methods`, actual `artifact_references`, path mapping, selected extensions and provenance locations |
 | `run.log` | Controller execution/status record; console progress is a separate presentation |
 | `provenance/run_provenance.json` | Requested/effective source bindings, selections, observed sampling, runtime and completion status |
@@ -187,11 +187,15 @@ controller; the unified YAML workflow is implemented. Reference-package,
 supplied-residue-library and input/config/report/graph/comparator validation
 remain separate supported Python APIs.
 
+A frame-only run uses `mania.run_plan.v2`, `mania.run_summary.v3`, `mania.run_provenance.v0.3` and `mania.runtime_metadata.v0.2` to bind each input’s frame record. Inventory v0.1 includes a mandatory SHA-256 for that record under both checksum policies. In v0.3, `sampling_by_condition` contains one entry per started input, identified by its full composite identity even when replicas share a condition. The `requested` field preserves the explicit file indexes or the configured range, stride and limit. The `effective` field reports the observed frames, including a partial population after interruption. [Frame evidence, partial outputs and readback](namd-inspection.md#frame-only)
+
+A verified-segment run writes `mania.run_plan.v3` and `mania.frame_evidence.v2`. Read the requested time separately from the observed time, local index, parent segment/frame and integration step. A missing grid point retains its request and reason. A completed empty frame has a measured zero contact count. Check method and run status even after integrity validation. The v0.4 provenance preserves physical selectors and windows, including mixed requests. [Segment results and worked example](namd-inspection.md#verified-segments)
+
 <a id="qualification"></a>
 ## Exploratory qualification and NaPi2b preview
 
 Strict roots retain `mania.run_summary.v1` and `mania.run_provenance.v0.1`.
-Exploratory uses `mania.run_summary.v2` and `mania.run_provenance.v0.2`, each with
+Native Exploratory uses `mania.run_summary.v2` and `mania.run_provenance.v0.2`, each with
 the same closed `mania.scientific_qualification.v1` object. It binds source
 identities/PBC declarations/upstream receipts, final method scopes and actual
 scientific artifact scopes. All outcomes retain

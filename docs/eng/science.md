@@ -14,13 +14,13 @@ PDB is a constructed tutorial of the generic loader, not qualification of an
 additional real-input workflow. Readers preserve ordering and close on error.
 Loading does not infer biological mapping, preparation or physical suitability.
 
-NAMD requires one bound DCD plus explicit element/time authority. PSF type keys
+Native NAMD requires one bound DCD plus explicit element/time authority. PSF type keys
 must match accepted CHARMM element definitions or supplied reviewed assignments;
 elements are not inferred from masses or atom names. Time binds config/log literal
 controls to the DCD header/count/source. Missing/conflicting controls block the
 coordinate method. There is no directory-based time inference.
 
-NAMD write steps are `range(firsttimestep + dcdfreq, numsteps + 1, dcdfreq)`;
+Native v1 NAMD write steps are `range(firsttimestep + dcdfreq, numsteps + 1, dcdfreq)`;
 `time_ps(step) = Decimal(step)*Decimal(timestep_fs)/1000`. These assign source
 time, not coordinates. Coordinate distances are in Å; retained times are in ps.
 Scientific identity is the explicit composite input key, not a path or condition
@@ -28,6 +28,8 @@ label. Invalid/unreadable inputs yield failure evidence, not zero measurements.
 
 Implementation: [trajectory loader](../../src/mania/preprocessing/trajectory_loader.py),
 [NAMD authority](../../src/mania/preprocessing/namd_authority.py).
+
+For a verified external NAMD export, `frame_only` preserves local file indices and leaves scientific time unknown. With `verified_segments`, each local file frame maps to one actual source write and integration step on a proven common clock. A completed frame with zero contacts counts in the observed population. A missing or failed observation withholds the full-population frequency. Physical time alone cannot establish PBC suitability. [Frame populations](namd-inspection.md#frame-only) · [Clock, writes and missing grid points](namd-inspection.md#verified-segments)
 
 <a id="frames"></a>
 ## Source frames and observed time

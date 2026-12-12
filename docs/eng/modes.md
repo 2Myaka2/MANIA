@@ -124,6 +124,8 @@ preparation evidence cannot accompany that mode. Verified nonperiodic/prepared
 inputs within Exploratory do not promote the run's scientific qualification.
 An empty effective request or a disabled required dependency is rejected.
 
+A derived NAMD input requires an explicit `mania.run_config.v2` Exploratory request. Choose `frame_only` for verified coordinates with unknown time, or `verified_segments` when original writes and the ordered export establish physical time. A failed clock check blocks the requested run. A separate frame-only request still requires verified correspondence and chemistry. [Derived NAMD workflows](namd-inspection.md)
+
 [Exploratory YAML](../../examples/exploratory.yaml) → `results-exploratory`.
 Its deliberate unverified declaration demonstrates both warning codes:
 
@@ -147,7 +149,7 @@ Full's automatic isolated SASA uses frame_stride=1 unless explicitly overridden.
 Custom/Exploratory use the setting only for explicit SASA; Basic has no automatic
 SASA and keeps explicit opt-in. A system override takes precedence. Two-stage
 sampling leaves all other methods and strict/Exploratory qualification unchanged.
-Genuine cross-directory absolute inputs are supported by the B-01 correction.
+Absolute input paths can identify files in different directories.
 See [1/2/10 settings and sparse means](configuration.md#sasa-frame-stride).
 
 

@@ -5,7 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from mania.preprocessing.namd_runtime import NAMDControlPaths
+    from pathlib import Path
+
+    from mania.preprocessing.namd_runtime import FrameOnlyBindings, NAMDControlPaths
+    from mania.run_config import System
 
 from mania.preprocessing.scientific_runtime import (
     PreprocessingOptionalDependencyError,
@@ -25,6 +28,9 @@ def load_single_condition_runtime(
     runtime_input: PreprocessingConditionRuntimeInput,
     *,
     namd_authority: NAMDControlPaths | None = None,
+    derived_system: System | None = None,
+    verified_bindings: FrameOnlyBindings | None = None,
+    excluded_paths: tuple[Path, ...] = (),
 ) -> PreprocessingConditionLoadResult:
     """Load one declared topology and its trajectories."""
     path_issues = _validate_paths(runtime_input)
@@ -41,36 +47,60 @@ def load_single_condition_runtime(
         )
         return _failed_result(runtime_input, (issue,))
 
+    frame_bindings = None
     try:
-        if namd_authority is not None:
+        if namd_authority is not None or derived_system is not None:
             if runtime_input.frame_time_ps is not None:
                 raise ValueError("NAMD authority conflicts with legacy frame_time_ps")
             if len(runtime_input.trajectory_paths) != 1:
                 raise ValueError("NAMD authority requires one explicitly bound DCD")
-        options = {"to_guess": ()} if namd_authority is not None else {}
-        universe = mda.Universe(
-            str(runtime_input.topology_path),
-            *[str(path) for path in runtime_input.trajectory_paths],
-            **options,
-        )
-        if namd_authority is not None:
-            from mania.preprocessing.namd_runtime import apply_namd_authority
+        if verified_bindings is not None and derived_system is None:
+            raise ValueError("A prior proof requires an explicit derived system")
+        if namd_authority is not None and derived_system is not None:
+            raise ValueError("Conflicting native and derived NAMD evidence")
+        if derived_system is not None:
+            from mania.preprocessing.namd_runtime import _load_frame_only_input
 
-            try:
-                apply_namd_authority(
-                    universe, runtime_input.topology_path,
-                    runtime_input.trajectory_paths[0], namd_authority,
+            if (
+                runtime_input.topology_path != derived_system.topology
+                or runtime_input.trajectory_paths != derived_system.trajectories
+            ):
+                raise ValueError(
+                    "Verification needs the untouched bound PSF and DCD reader"
                 )
-            except Exception:
-                universe.trajectory.close()
-                raise
-    except Exception:
+            universe, frame_bindings = _load_frame_only_input(
+                derived_system,
+                excluded_paths=excluded_paths,
+                bindings=verified_bindings,
+            )
+        else:
+            options = {"to_guess": ()} if namd_authority else {}
+            universe = mda.Universe(
+                str(runtime_input.topology_path),
+                *[str(path) for path in runtime_input.trajectory_paths],
+                **options,
+            )
+            if namd_authority is not None:
+                from mania.preprocessing.namd_runtime import apply_namd_authority
+
+                try:
+                    apply_namd_authority(
+                        universe,
+                        runtime_input.topology_path,
+                        runtime_input.trajectory_paths[0],
+                        namd_authority,
+                    )
+                except BaseException:
+                    universe.trajectory.close()
+                    raise
+    except Exception as exc:
         issue = PreprocessingTrajectoryLoadIssue(
             kind="load_error",
             field=f"{MDANALYSIS_NAME}.Universe",
             message=(
                 "The scientific runtime could not load the declared "
                 "topology and trajectory files."
+                + (f" Derived NAMD admission: {exc}" if derived_system else "")
             ),
             path=runtime_input.topology_path,
         )
@@ -80,6 +110,7 @@ def load_single_condition_runtime(
         condition_name=runtime_input.condition_name,
         runtime_object=universe,
         runtime_type=_runtime_type(universe),
+        frame_bindings=frame_bindings,
         topology_path=runtime_input.topology_path,
         trajectory_paths=runtime_input.trajectory_paths,
     )

@@ -8,19 +8,39 @@
 <a id="install"></a>
 ## A1. Получите исходники и установите изолированное окружение
 
-В доступной для записи родительской папке получите исходники и создайте
-виртуальное окружение вне checkout. Нужны Python 3.12 и сеть для обычного
-разрешения зависимостей pip. Вместо него можно использовать `python3.11`, если
-Python 3.11 установлен в вашем окружении. Если полный checkout уже получен,
-начните с `cd MANIA`.
+Начните в новой доступной для записи родительской папке. Скопируйте полный 40-символьный идентификатор нужного публичного коммита. Команды выбирают этот коммит, устанавливают его в новое окружение и сверяют файлы импортированного ядра с исходниками. Сохраните выведенные путь импорта и идентификатор коммита. Проверка только номера версии пройдёт и у старых сборок 0.2.0. Используйте Python 3.12 или подставьте `python3.11`, если он установлен. Обычная установка зависимостей pip требует доступа к сети.
 
 ```bash
-git clone https://github.com/2Myaka2/MANIA.git
+set -eu
+read -r -p 'MANIA commit (40 hex): ' MANIA_REV
+[[ "$MANIA_REV" =~ ^[0-9a-f]{40}$ ]]
+git clone --branch main https://github.com/2Myaka2/MANIA.git
 cd MANIA
-python3.12 -m venv ../mania-venv
-source ../mania-venv/bin/activate
+git switch --detach "$MANIA_REV"
+test "$(git rev-parse HEAD)" = "$MANIA_REV"
+env_dir=$(mktemp -d ../mania-venv.XXXXXXXX)
+python3.12 -m venv "$env_dir"
+source "$env_dir/bin/activate"
 python -m pip install ".[md]"
-mania --version
+python -I -B -m mania --version
+python -I -B - <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+import mania
+from mania.preprocessing import frame_evidence, namd_segments
+
+def sources(folder):
+    return {p.relative_to(folder): hashlib.sha256(p.read_bytes()).digest()
+            for p in folder.rglob("*.py")}
+
+installed = Path(mania.__file__).resolve().parent
+assert installed.is_relative_to(Path(sys.prefix).resolve())
+assert mania.__version__ == "0.2.0"
+assert sources(installed) == sources(Path("src/mania"))
+print(installed)
+PY
+git rev-parse HEAD
 ```
 
 Так устанавливается дистрибутив `mania-wania==0.2.0` с поддерживаемым extra `md`;
@@ -34,13 +54,7 @@ Base требует NumPy >=2,<3, Pydantic >=2.7,<3 и PyYAML >=6,<7; чтени
 <a id="copy"></a>
 ## A2. Скопируйте и выполните первый синтетический пример
 
-Оставьте окружение активным и перейдите в родительскую папку checkout, как показано ниже.
-Исходные ресурсы — четыре
-YAML-файла в [examples/](../../examples/basic.yaml) и
-[неизменённый tiny.pdb](../../examples/tiny.pdb). Исходные дистрибутивы содержат
-общие примеры; установленные wheels не предоставляют API учебных ресурсов.
-Необязательный `MANIA_Examples.zip` содержит ровно эти пять файлов в папке
-`examples/`; при использовании полного checkout архив не нужен.
+Оставьте окружение активным. Четыре базовых YAML используют общий [tiny.pdb](../../examples/tiny.pdb). Необязательный архив `MANIA_Examples.zip` содержит эти пять файлов в `examples/`. Для двух примеров NAMD нужны скрипты генерации и соседние YAML той же ревизии исходников. Держите оба скрипта вместе, поскольку генератор сегментов загружает соседний скрипт. Дистрибутив исходников содержит руководства и примеры. Wheel ядра предоставляет команду и пакет Python. [Расчёт по кадрам](namd-inspection.md#frame-only) · [Проверенные сегменты](namd-inspection.md#verified-segments)
 
 ```bash
 cd ..
@@ -189,8 +203,7 @@ Exploratory **не исправляет периодические коорди�
 Когда метод требует, предоставьте дополнительные научные источники: preparation/
 source bindings, явные настройки кадров/времени, RMSD reference/mapping/selections,
 метаданные молекулярных партнёров, биологические аннотации, matching сравнения,
-доступность реплик или QC/reviewer records. Для NAMD PSF/DCD нужны явные источники
-элементов/времени и один связанный DCD. Не выдумывайте эти входы. См.
+доступность реплик или QC/reviewer records. Для нативного NAMD нужны явные источники элементов/времени и один связанный DCD. Для производного экспорта см. [расчёт по кадрам](namd-inspection.md#frame-only) или [расчёт по проверенным сегментам](namd-inspection.md#verified-segments). Не выдумывайте эти входы. См.
 [Конфигурацию](configuration.md) и [Науку](science.md). Научная квалификация
 реальных входов не завершена. Этот публичный снимок вычисляет RMSF/SASA; см.
 [настройки и применение](configuration.md#rmsf-sasa) и

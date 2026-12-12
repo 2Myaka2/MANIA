@@ -8,19 +8,39 @@ unrestricted operating-system support or scientific qualification of real inputs
 <a id="install"></a>
 ## A1. Obtain source and install an isolated environment
 
-In a writable parent directory, obtain the source and create a virtual environment
-outside the checkout. You need Python 3.12 and network access for ordinary pip
-dependency resolution. You may use `python3.11` instead when Python 3.11 is
-installed in your environment. If you already have the full source checkout,
-start with `cd MANIA`.
+Start in a fresh writable parent directory. Copy the full 40-character public commit ID of the revision you intend to run. The commands pin that commit, install into a new environment, and compare the imported Core files with that checkout. Keep the printed import path and commit ID. A version check alone also succeeds for older 0.2.0 builds. Use Python 3.12 or substitute `python3.11` if installed. Ordinary pip dependency resolution requires network access.
 
 ```bash
-git clone https://github.com/2Myaka2/MANIA.git
+set -eu
+read -r -p 'MANIA commit (40 hex): ' MANIA_REV
+[[ "$MANIA_REV" =~ ^[0-9a-f]{40}$ ]]
+git clone --branch main https://github.com/2Myaka2/MANIA.git
 cd MANIA
-python3.12 -m venv ../mania-venv
-source ../mania-venv/bin/activate
+git switch --detach "$MANIA_REV"
+test "$(git rev-parse HEAD)" = "$MANIA_REV"
+env_dir=$(mktemp -d ../mania-venv.XXXXXXXX)
+python3.12 -m venv "$env_dir"
+source "$env_dir/bin/activate"
 python -m pip install ".[md]"
-mania --version
+python -I -B -m mania --version
+python -I -B - <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+import mania
+from mania.preprocessing import frame_evidence, namd_segments
+
+def sources(folder):
+    return {p.relative_to(folder): hashlib.sha256(p.read_bytes()).digest()
+            for p in folder.rglob("*.py")}
+
+installed = Path(mania.__file__).resolve().parent
+assert installed.is_relative_to(Path(sys.prefix).resolve())
+assert mania.__version__ == "0.2.0"
+assert sources(installed) == sources(Path("src/mania"))
+print(installed)
+PY
+git rev-parse HEAD
 ```
 
 This installs the distribution `mania-wania==0.2.0` with the supported `md` extra;
@@ -34,13 +54,7 @@ is the isolated installed equivalent of the `mania` console command.
 <a id="copy"></a>
 ## A2. Copy and run the first synthetic tutorial
 
-Keep the environment active and move to the checkout's parent directory below.
-The source
-resources are the four YAML files in [examples/](../../examples/basic.yaml) and
-[unchanged tiny.pdb](../../examples/tiny.pdb). Source distributions contain the
-generic examples; installed wheels do not expose a tutorial-resource API. The
-optional `MANIA_Examples.zip` contains exactly these five files under `examples/`;
-you do not need it when using the full checkout.
+Keep the environment active. The four basic YAMLs share [tiny.pdb](../../examples/tiny.pdb). The optional `MANIA_Examples.zip` contains these five files under `examples/`. The two NAMD tutorials use the generator scripts and adjacent YAMLs from the same source revision. Keep both scripts together because the segment generator loads its sibling. The source distribution includes the guides and examples. The Core wheel provides the command and Python package. [Frame-only tutorial](namd-inspection.md#frame-only) · [Verified segments tutorial](namd-inspection.md#verified-segments)
 
 ```bash
 cd ..
@@ -186,8 +200,7 @@ Cartesian distances across periodic boundaries may be physically unsuitable.
 Supply additional scientific authority when required: preparation/source bindings,
 explicit frame/time controls, RMSD reference/mapping/selections, molecular-partner
 metadata, biological annotations, comparison matching, replica availability or
-QC/reviewer records. NAMD PSF/DCD requires explicit element/time authority and
-one bound DCD. Do not fabricate these inputs. See [Configuration](configuration.md)
+QC/reviewer records. Native NAMD requires explicit element/time authority and one bound DCD. For a derived export follow the [frame-only](namd-inspection.md#frame-only) or [verified-segments walkthrough](namd-inspection.md#verified-segments). Do not fabricate these inputs. See [Configuration](configuration.md)
 and [Science](science.md). Real-input scientific qualification remains incomplete.
 This public source snapshot computes RMSF and SASA; see
 [settings and usage](configuration.md#rmsf-sasa) and

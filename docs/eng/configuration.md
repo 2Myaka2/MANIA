@@ -1,6 +1,6 @@
 # Configuration reference
 
-The UTF-8 YAML schema is **`mania.run_config.v1`**. A YAML describes a request;
+Native inputs use **`mania.run_config.v1`**. Both derived NAMD time policies require Exploratory and **`mania.run_config.v2`**. A YAML describes a request;
 scientific source files establish the authority that individual methods need.
 Start from a [copied executable example](quickstart.md#copy), not an imagined
 field or a historical configuration API. Defaults below are the current run
@@ -11,7 +11,7 @@ interface; legacy Python options have separate contracts.
 
 | Field | Required / default | Meaning |
 | --- | --- | --- |
-| `schema_version` | Required literal `mania.run_config.v1` | Versioned closed schema |
+| `schema_version` | `mania.run_config.v1` or `mania.run_config.v2` | Versioned closed schema |
 | `project` | Required nonempty string | Scientific project identity |
 | `mode` | `basic` | `basic`, `custom`, `full`, `exploratory` |
 | `systems` | Required nonempty ordered list | Input entries and scientific identities |
@@ -33,7 +33,7 @@ composite identities fail. Repeated conditions do not merge inputs or imply
 paired populations. Labels cannot be inferred from directory names.
 
 Optional entries are `frames`, `physical_time`, `reference`, `mapping_path`,
-`annotations_path`, `partners_path`, `namd_authority`, `input_binding_path`,
+`annotations_path`, `partners_path`, `namd_authority`, `namd_input` (v2), `input_binding_path`,
 `fasta_path` and `method_overrides`. Their absence is allowed only when the chosen
 calculation does not need them. A sequence alone supplies no MD observations.
 
@@ -209,7 +209,7 @@ finite atoms (rank >=2); evaluation needs >=1, with no independent rank rule.
 | `reference: {reference_path: ..., sha256: ...}` | `mania.reference.v1`; optional file SHA; full ordered roster digest is separately validated |
 | `mapping_path` / `annotations_path` | `mania.residue_mapping.v1` / `mania.annotations.v1`; explicit chemistry, namespaces, completeness |
 | `partners_path` | Supplied molecular-partner topology/metadata, components and glycan linkage; no universal residue-name guess |
-| `namd_authority: {elements_path: ..., time_path: ...}` | `mania.namd_atom_type_elements.v1`, `mania.namd_time_authority.v1`; required for NAMD coordinate reads, exactly one bound DCD |
+| `namd_authority: {elements_path: ..., time_path: ...}` | `mania.namd_atom_type_elements.v1`, `mania.namd_time_authority.v1`; required for native NAMD coordinate reads, exactly one bound DCD |
 | `input_binding_path` / `fasta_path` | Source-bound identities/frame/preparation evidence / optional sequence evidence, not automatic scientific authority |
 | `comparisons[]` | `id`, >=2 ordered `members`, `matching_path`, optional `annotations_path`; each member has `system_id`, `trajectory_id`, `replica_id` |
 | `replica_groups[]` | `id`, >=1 ordered `members`, `reference_id`, `layer: protein\|lipid\|glycan`, `availability_path`, optional `correspondence_path`, `qc_decisions_path`; specialized layers require correspondence |
@@ -229,6 +229,10 @@ Ordered members contain `identity`, `qc_evidence`, `window_input`,
 `role`, `path`, `size_bytes`, `sha256` relative to its declared authority root.
 Use the supported constructors/readers; do not fabricate these documents.
 A selected profile may supply its policy, but cannot invent sources or decisions.
+
+A derived NAMD system reads exactly one runtime DCD. Set `namd_input.derived_topology_path` to its atom/frame proof and `namd_input.elements_path` to the element control for the loaded PSF. For unknown time, select `namd_input.time.kind: frame_only` and supply its nonblank `declaration`. Use file frames. The scientific clock stays unknown. Missing or invalid proof blocks the request. [Runnable example and restrictions](namd-inspection.md#frame-only)
+
+For a source-verified clock, select `namd_input.time.kind: verified_segments` and supply `lineage_path`. Select either `frames` or `physical_time`. The latter accepts physical windows. [Complete YAML and migration](namd-inspection.md#verified-segments)
 
 <a id="output"></a>
 ## Output and reproducibility settings
@@ -257,7 +261,7 @@ zero. Confirm the plan with [dry-run](commands.md#dry-run) before execution.
 <a id="rmsf-sasa"></a>
 ## RMSF and SASA in this source snapshot requests
 
-These additions retain the single `mania.run_config.v1` schema. The following
+These method options are shared by both configuration schemas. The following
 **methods fragment** is merged into a complete configuration in an independent
 workspace with explicit source identities, valid inputs and a distinct
 `output.root`. Build and install this public source snapshot using the
@@ -346,8 +350,7 @@ and [mode expansion](modes.md#full). Technical read-back is not scientific valid
 such as **1, 2, 10**. The same field in
 `systems[].method_overrides.sasa.frame_stride` takes precedence over the global
 value using the retained merge rules. Zero, negatives, strings, floats (including
-10.0), bool and null fail. There is no silent cap or rounding and no new YAML
-schema: only `mania.run_config.v1`. This source snapshot supports this setting; the initial public 0.2.0 snapshot did not.
+10.0), bool and null fail. The same exact stride rule applies in both schemas. This source snapshot supports this setting; the initial public 0.2.0 snapshot did not.
 
 First MANIA constructs its existing ordered **global requested sequence G** using
 `frames` or source-bound physical-time controls. SASA then selects **positions**
@@ -378,7 +381,7 @@ Resolved defaults/options appear in plan/status/provenance and the effective
 config; implicit Full presets are recorded in per-system effective-config comments
 without pretending they were explicit requests.
 
-B-01 is corrected in this source snapshot: genuine absolute topology and
+Absolute topology and
 trajectory paths may be outside the YAML folder. Genuine NAMD element/time JSON
 may also be outside a prepared input binding's root. Each declared source is
 independently bound to its exact role, identity and SHA256; no shared `/` root,

@@ -305,6 +305,8 @@ def _condition_results(
 
 def _artifact_rows(
     condition_result: PreprocessingConditionContactsResult,
+    *,
+    require_complete_population: bool = False,
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     observations: dict[tuple[int, int, str, int], _Observation] = {}
     residue_identities: dict[int | str, _ResidueIdentity] = {}
@@ -312,6 +314,8 @@ def _artifact_rows(
         condition_result.frame_results,
         key=lambda result: result.frame_index,
     ):
+        if require_complete_population and not frame.passed:
+            continue
         for contact in frame.contacts:
             observation = _observation(
                 frame.frame_index,
@@ -339,6 +343,13 @@ def _artifact_rows(
             item.edge_type,
         ),
     )
+    perframe_rows = [
+        _perframe_row(condition_result.condition_name, observation)
+        for observation in ordered_observations
+    ]
+    if require_complete_population and not condition_result.passed:
+        return [], perframe_rows
+
     accumulator = InteractionAccumulator()
     for observation in ordered_observations:
         accumulator.add(
@@ -353,10 +364,6 @@ def _artifact_rows(
     edge_rows = [
         _edge_row(aggregate, residue_identities)
         for aggregate in aggregates
-    ]
-    perframe_rows = [
-        _perframe_row(condition_result.condition_name, observation)
-        for observation in ordered_observations
     ]
     return edge_rows, perframe_rows
 

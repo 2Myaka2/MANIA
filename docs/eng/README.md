@@ -1,14 +1,6 @@
 # MANIA user guide
 
-MANIA turns an explicit molecular-analysis request into scientific CSV/JSON,
-method statuses and provenance. Core is usable independently; coordinate reading
-requires the optional MD runtime. This guide describes the **public source
-snapshot**, including RMSF/SASA: [settings and usage](configuration.md#rmsf-sasa),
-[definitions](science.md#rmsf-sasa) and [outputs](outputs.md#rmsf-sasa).
-Package metadata remains **0.2.0**. This source-branch update is not a new numbered
-software release; record the public Git commit because the version alone cannot
-distinguish this code from the initial public snapshot. Technical verification
-does not establish scientific qualification for an intended input or use.
+MANIA turns an explicit YAML request into scientific CSV/JSON, method statuses and provenance. Install the chosen source commit with `md` for coordinate analysis. The four basic examples and the two derived NAMD tutorials run in separate workspaces. Package and runtime version **0.2.0** covers several source revisions. [Installation and build identity](quickstart.md#install)
 
 Start with [Quickstart](quickstart.md), then [Modes](modes.md),
 [Configuration](configuration.md) and [Outputs](outputs.md). Consult
@@ -18,6 +10,8 @@ Start with [Quickstart](quickstart.md), then [Modes](modes.md),
 | --- | --- |
 | Install and run a synthetic tutorial outside the repository | [Quickstart](quickstart.md) |
 | Inspect a plan, run, interpret exit codes | [Commands](commands.md) |
+| Inspect a NAMD PSF/DCD, verify an export or run frame-only Exploratory | [NAMD input inspection](namd-inspection.md) |
+| Reconstruct the physical time of one NAMD export | [Verified segments and runnable example](namd-inspection.md#verified-segments) |
 | Describe inputs, selections, time and scientific authorities | [Configuration](configuration.md) |
 | Choose Basic, Custom, Full or Exploratory | [Modes](modes.md) |
 | Understand formulas, populations and limitations | [Science](science.md) |
@@ -54,10 +48,7 @@ flowchart LR
 
 [Language gateway](../README.md) · [Repository overview](../../README.md)
 
-This source snapshot includes approved [SASA frame_stride](configuration.md#sasa-frame-stride)
-and B-01 source-path compatibility. Historical numbered artifacts remain unchanged;
-source publication and scientific qualification are separate.
-
+SASA uses 3,840 points by default and supports its own [frame stride](configuration.md#sasa-frame-stride). See the [RMSF and SASA definitions](science.md#rmsf-sasa) and [output files](outputs.md#rmsf-sasa).
 
 ---
 

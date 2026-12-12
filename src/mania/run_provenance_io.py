@@ -17,10 +17,14 @@ from mania.run_provenance import (
     ConditionSamplingProvenance,
     EffectiveFrameSampling,
     ExploratoryRunProvenance,
+    FrameOnlyRunProvenance,
+    InputSamplingProvenance,
+    PhysicalInputSamplingProvenance,
     PortableArtifactReference,
     RequestedFrameSampling,
     RunProvenance,
     RunProvenanceIssue,
+    TimeAwareRunProvenance,
 )
 from mania.software_identity import SoftwareIdentity
 
@@ -75,16 +79,47 @@ def _read_software_identity(value: Any) -> SoftwareIdentity:
     return SoftwareIdentity(**values)
 
 
-def _read_condition_sampling(value: Any) -> ConditionSamplingProvenance:
-    values = _provenance_fields(value, ConditionSamplingProvenance)
-    values["requested"] = RequestedFrameSampling(
-        **_provenance_fields(values["requested"], RequestedFrameSampling)
-    )
+def _read_condition_sampling(
+    value: Any, *, per_input: bool, time_aware: bool
+) -> (
+    InputSamplingProvenance
+    | PhysicalInputSamplingProvenance
+    | ConditionSamplingProvenance
+):
+    model: type[
+        InputSamplingProvenance
+        | PhysicalInputSamplingProvenance
+        | ConditionSamplingProvenance
+    ] = InputSamplingProvenance if per_input else ConditionSamplingProvenance
+    if time_aware and isinstance(value, dict):
+        requested = value.get("requested")
+        if isinstance(requested, dict) and set(requested) == {"physical_time"}:
+            model = PhysicalInputSamplingProvenance
+    values = _provenance_fields(value, model)
+    if per_input:
+        from mania.canonical_reference import InputIdentity
+        from mania.run_config import Frames, PhysicalTime
+
+        values["input_identity"] = InputIdentity.model_validate(
+            values["input_identity"]
+        )
+        values["requested"] = (
+            PhysicalTime.model_validate(values["requested"]["physical_time"])
+            if model is PhysicalInputSamplingProvenance
+            else Frames.model_validate(values["requested"])
+        )
+    else:
+        values["requested"] = RequestedFrameSampling(
+            **_provenance_fields(values["requested"], RequestedFrameSampling)
+        )
     if values["effective"] is not None:
         values["effective"] = EffectiveFrameSampling(
             **_provenance_fields(values["effective"], EffectiveFrameSampling)
         )
-    return ConditionSamplingProvenance(**values)
+    sample = model(**values)
+    if per_input and sample.to_dict() != value:
+        raise ValueError("Invalid input sampling fields")
+    return sample
 
 
 def read_run_provenance(path: str | Path) -> RunProvenance:
@@ -113,21 +148,21 @@ def read_run_provenance(path: str | Path) -> RunProvenance:
         ) from None
     if not isinstance(data, dict):
         raise RunProvenanceReadError("Run provenance root must be a JSON object.")
-    if data.get("schema_version") not in (
-        RUN_PROVENANCE_SCHEMA_VERSION,
-        "mania.run_provenance.v0.2",
-    ):
+    models: dict[str, type[RunProvenance]] = {
+        RUN_PROVENANCE_SCHEMA_VERSION: RunProvenance,
+        "mania.run_provenance.v0.2": ExploratoryRunProvenance,
+        "mania.run_provenance.v0.3": FrameOnlyRunProvenance,
+        "mania.run_provenance.v0.4": TimeAwareRunProvenance,
+    }
+    schema = data.get("schema_version")
+    if not isinstance(schema, str) or schema not in models:
         raise RunProvenanceReadError("Unsupported run provenance schema_version.")
     if data.get("kind") != RUN_PROVENANCE_KIND:
         raise RunProvenanceReadError("Unsupported run provenance kind.")
     try:
-        model = (
-            ExploratoryRunProvenance
-            if data["schema_version"] == "mania.run_provenance.v0.2"
-            else RunProvenance
-        )
+        model = models[schema]
         values = _provenance_fields(data, model)
-        if model is ExploratoryRunProvenance:
+        if issubclass(model, ExploratoryRunProvenance):
             from mania.scientific_qualification import ScientificQualificationV1
 
             payload = values["scientific_qualification"]
@@ -143,6 +178,14 @@ def read_run_provenance(path: str | Path) -> RunProvenance:
             and values["resolved_configuration"].get("mode") == "exploratory"
         ):
             raise ValueError("Exploratory provenance requires v0.2")
+        per_input = model in (FrameOnlyRunProvenance, TimeAwareRunProvenance)
+        if per_input:
+            from mania.run_summary import decode_frame_references
+
+            values["frame_evidence"] = decode_frame_references(
+                values["frame_evidence"],
+                verified_segments=model is TimeAwareRunProvenance,
+            )
         values.pop("schema_version")
         values.pop("kind")
         for name in ("started_at_utc", "ended_at_utc"):
@@ -155,7 +198,9 @@ def read_run_provenance(path: str | Path) -> RunProvenance:
         for name in ("command", "conditions"):
             values[name] = tuple(_provenance_array(values[name]))
         values["sampling_by_condition"] = tuple(
-            _read_condition_sampling(item)
+            _read_condition_sampling(
+                item, per_input=per_input, time_aware=model is TimeAwareRunProvenance
+            )
             for item in _provenance_array(values["sampling_by_condition"])
         )
         values["artifact_references"] = tuple(
@@ -215,7 +260,12 @@ def write_run_provenance(
     overwrite: bool = False,
 ) -> RunProvenanceWriteResult:
     """Publish complete UTF-8 JSON atomically, without inspecting artifacts."""
-    if type(provenance) not in (RunProvenance, ExploratoryRunProvenance):
+    if type(provenance) not in (
+        RunProvenance,
+        ExploratoryRunProvenance,
+        FrameOnlyRunProvenance,
+        TimeAwareRunProvenance,
+    ):
         raise ValueError("provenance must be RunProvenance")
     if type(overwrite) is not bool:
         raise ValueError("overwrite must be a bool")

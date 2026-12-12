@@ -24,6 +24,8 @@ sources. `checksum_mode: sha256` requests full configured-input hashing; cost th
 I/O for large inputs. `none` does not waive mandatory reference/authority hashes.
 Dry-run does not hash a huge trajectory or establish full frame compatibility.
 
+For both `frame_only` and `verified_segments`, keep the original NAMD configuration and log for every source segment, both PSFs, the original and exported DCDs, the ordered atom and frame maps, the export settings and the element assignments for the loaded PSF. Keep the verification records and the files they reference at their recorded paths. For `verified_segments`, preserve segment order, any initialization and checkpoint files used, and the relocation map if applicable. Record the installed source commit. [Evidence to preserve](namd-inspection.md#verified-segments)
+
 <a id="environment"></a>
 ## Preserve the installed numerical environment
 

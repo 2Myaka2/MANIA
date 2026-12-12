@@ -117,12 +117,23 @@ def load_temporal_rin_input(
     *,
     condition: str,
     config: TemporalRinConfig | None = None,
+    completed_frame_indexes: tuple[int, ...] | None = None,
+    completed_frame_times_ps: Mapping[int, float] | None = None,
 ) -> TemporalRinInput:
     """Load and validate one accepted ``contacts_perframe_{condition}.csv``.
 
-    Empty or header-only artifacts produce no rows, sampled frames, or windows.
-    The explicit ``condition`` remains the identity for that empty input.
+    By default the population consists of indexes in accepted rows. A bound
+    caller supplies the complete roster after validating successful contact
+    detection at every index, and the indexed actual times if verified.
     """
+    if completed_frame_times_ps is not None and (
+        completed_frame_indexes is None
+        or set(completed_frame_times_ps) != set(completed_frame_indexes)
+        or any(not math.isfinite(t) for t in completed_frame_times_ps.values())
+    ):
+        raise TemporalRinInputError(
+            "Verified contact times must cover the completed roster"
+        )
     expected_condition = _required_condition(condition)
     selected_config = config or TemporalRinConfig()
     source_rows = _read_csv_rows(Path(contacts_perframe_path))
@@ -193,7 +204,27 @@ def load_temporal_rin_input(
         )
 
     rows = tuple(sorted(parsed_rows, key=_contact_row_sort_key))
-    sampled_frames = tuple(sorted({row.frame_index for row in rows}))
+    row_indexes = {row.frame_index for row in rows}
+    if completed_frame_indexes is None:
+        sampled_frames = tuple(sorted(row_indexes))
+    else:
+        sampled_frames = completed_frame_indexes
+        policy = "frame-only" if completed_frame_times_ps is None else "verified"
+        if (
+            not sampled_frames
+            or any(type(index) is not int or index < 0 for index in sampled_frames)
+            or sampled_frames != tuple(sorted(set(sampled_frames)))
+        ):
+            raise TemporalRinInputError(
+                f"The completed {policy} contact roster must be nonempty and ordered"
+            )
+        times = completed_frame_times_ps or {}
+        if not row_indexes.issubset(sampled_frames) or any(
+            row.time_ps != times.get(row.frame_index) for row in rows
+        ):
+            raise TemporalRinInputError(
+                f"Contact rows contradict the completed {policy} roster or time policy"
+            )
     windows = generate_temporal_windows(
         expected_condition,
         sampled_frames,
