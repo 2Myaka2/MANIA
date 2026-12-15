@@ -80,10 +80,16 @@ def _paths(value: object) -> Iterator[Path]:
             yield from _paths(item)
 
 
-def _reject_frame_only_role_aliases(config: RunConfig) -> None:
-    if config.schema_version != "mania.run_config.v2":
-        return
+def _distinct_trajectory_roles(config: RunConfig) -> tuple[Path, ...]:
     trajectories = {p for system in config.systems for p in system.trajectories}
+    for system in config.systems:
+        if system.preparation:
+            if (
+                system.preparation.raw_subset in trajectories
+                or system.preparation.operations == system.preparation.raw_subset
+            ):
+                raise RunPreflightError("Prepared and raw DCD roles must be distinct")
+            trajectories.add(system.preparation.raw_subset)
     authority_paths = dict.fromkeys(
         path
         for model, skip in (
@@ -93,13 +99,29 @@ def _reject_frame_only_role_aliases(config: RunConfig) -> None:
         for field in type(model).model_fields
         if field not in skip
         for path in _paths(getattr(model, field))
+        if not (
+            field == "preparation"
+            and getattr(model, "preparation", None)
+            and path == cast(Any, model).preparation.raw_subset
+        )
     )
     if trajectories.intersection(authority_paths):
         raise RunPreflightError(
             "A trajectory aliases a non-trajectory configuration role"
         )
-    for path in authority_paths:
-        require_bounded_authority_file(path)
+    return tuple(authority_paths)
+
+
+def _reject_trajectory_role_aliases(config: RunConfig) -> None:
+    if config.schema_version in {
+        "mania.run_config.v2",
+        "mania.run_config.v3",
+        "mania.run_config.v4",
+        "mania.run_config.v5",
+        "mania.run_config.v6",
+    }:
+        for path in _distinct_trajectory_roles(config):
+            require_bounded_authority_file(path)
 
 
 def load_run_config(path: str | Path) -> RunConfig:
@@ -149,7 +171,7 @@ def load_run_config(path: str | Path) -> RunConfig:
         for p in _paths(getattr(config, name))
     )
     require_input_files((*inputs, source))
-    _reject_frame_only_role_aliases(config)
+    _reject_trajectory_role_aliases(config)
     from mania.artifact_inventory_io import stream_file_sha256
 
     for system in config.systems:

@@ -1200,9 +1200,20 @@ def _term_key(name: str, row: tuple[int, ...]) -> tuple[int, ...]:
 
 
 def _read_psf(path: Path) -> _PSF:
+    return read_psf_topology(path)[0]
+
+
+def read_psf_topology(path: Path) -> tuple[_PSF, Any]:
+    """Read raw atom/term identities and their independently checked topology."""
+    return _validated_psf(path, _psf_sections(path))
+
+
+def _validated_psf(
+    path: Path, sections: dict[str, tuple[list[int], list[str]]]
+) -> tuple[_PSF, Any]:
+    """Consume parsed sections, comparing raw identities to the runtime reader."""
     from mania.preprocessing.scientific_runtime import require_mdanalysis
 
-    sections = _psf_sections(path)
     counts, records = sections.pop("NATOM")
     title_counts, _ = sections.pop("NTITLE")
     if counts != [len(records)] or not records or len(title_counts) != 1:
@@ -1259,7 +1270,7 @@ def _read_psf(path: Path) -> _PSF:
             row[::-1] if row[0] > row[-1] else row for row in terms.get(key, [])
         ):
             raise ValueError(f"PSF reader and original section disagree: {key}")
-    return _PSF(atoms, residues, terms)
+    return _PSF(atoms, residues, terms), topology
 
 
 def _check_topology(

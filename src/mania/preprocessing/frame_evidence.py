@@ -140,6 +140,12 @@ class VerifiedTimeTimestep:
         return getattr(self._timestep, key)
 
 
+class LocalFrame(_StrictModel):
+    requested_ordinal: Index
+    file_index: Index
+    scientific_time_ps: None
+
+
 class FileFrame(_StrictModel):
     requested_ordinal: Index
     file_index: Index
@@ -210,9 +216,9 @@ class _FrameEvidence(_StrictModel):
     identity: InputIdentity
     source_frame_count: Positive
     sources: dict[Text, SourceIdentity]
-    frames: tuple[FileFrame | VerifiedFileFrame | MissingTimeFrame, ...] = Field(
-        min_length=1
-    )
+    frames: tuple[
+        FileFrame | VerifiedFileFrame | MissingTimeFrame | LocalFrame, ...
+    ] = Field(min_length=1)
     layers: dict[Text, FrameLayer]
 
     @property
@@ -340,7 +346,9 @@ class _FrameEvidence(_StrictModel):
                 )
 
 
-def _time_ps(frame: FileFrame | VerifiedFileFrame | MissingTimeFrame) -> float | None:
+def _time_ps(
+    frame: FileFrame | VerifiedFileFrame | MissingTimeFrame | LocalFrame,
+) -> float | None:
     return None if frame.scientific_time_ps is None else float(frame.scientific_time_ps)
 
 
@@ -534,9 +542,7 @@ class FrameLedger:
             )
         return self.indexes
 
-    def record(
-        self, methods: Iterable[MethodStatus]
-    ) -> FrameEvidence | VerifiedFrameEvidence:
+    def _layers(self, methods: Iterable[MethodStatus]) -> dict[str, FrameLayer]:
         layers: dict[str, FrameLayer] = {}
         for m in methods:
             if (
@@ -578,6 +584,12 @@ class FrameLedger:
                     sorted(observations, key=lambda o: o.requested_ordinal)
                 ),
             )
+        return layers
+
+    def record(
+        self, methods: Iterable[MethodStatus]
+    ) -> FrameEvidence | VerifiedFrameEvidence:
+        layers = self._layers(methods)
         order = self.bindings.order
         assert self.system.namd_input is not None
         if self.system.verified_segments:

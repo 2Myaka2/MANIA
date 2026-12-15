@@ -7,8 +7,14 @@ import secrets
 import stat
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from contextlib import ExitStack
+
+    from mania.run_config import RunConfig
 
 from mania.canonical_reference import InputIdentity
 from mania.run_config import RunPreflightError, _path
@@ -317,3 +323,305 @@ def publish_new_evidence(
                     os.unlink(name, dir_fd=directory)
     finally:
         os.close(directory)
+
+
+@dataclass(frozen=True)
+class PriorResult:
+    root: Path
+    run_id: str
+
+
+@dataclass(frozen=True)
+class ResultCleanupWarning:
+    previous: PriorResult
+    detail: str
+    interrupted: bool = False
+
+
+@dataclass(frozen=True)
+class _DirectoryStamp:
+    device: int
+    inode: int
+    mode: int
+
+
+def _directory_stamp(path: Path) -> _DirectoryStamp | None:
+    try:
+        state = safe_absolute(path).lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(state.st_mode):
+        raise RunPreflightError(f"Result path is not a directory: {path}")
+    return _DirectoryStamp(state.st_dev, state.st_ino, stat.S_IMODE(state.st_mode))
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int, str]:
+    from mania.artifact_inventory_io import stream_file_sha256
+
+    state = path.stat()
+    return state.st_dev, state.st_ino, state.st_mtime_ns, stream_file_sha256(path)
+
+
+@dataclass(frozen=True)
+class _DestinationSnapshot:
+    directory: _DirectoryStamp | None
+    files: dict[Path, tuple[int, int, int, str]]
+    run_id: str | None
+
+
+@dataclass(frozen=True)
+class ResultPublication:
+    root: Path
+    cleanup_warning: ResultCleanupWarning | None = None
+    exception: BaseException | None = None
+    unverified_prior: Path | None = None
+
+
+class ResultInstallationError(RuntimeError):
+    """The staged generation could not be confirmed as installed."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        previous: PriorResult | None = None,
+        recovery: PriorResult | None = None,
+        interrupted: bool = False,
+        unverified_paths: tuple[Path, ...] = (),
+    ) -> None:
+        super().__init__(detail)
+        self.previous = previous
+        self.recovery = recovery
+        self.interrupted = interrupted
+        self.unverified_paths = unverified_paths
+
+
+class ResultTransaction:
+    """Stage an owned run beside its destination and install it as a generation."""
+
+    def __init__(
+        self, config: RunConfig, nested: tuple[Path, ...], cleanup: ExitStack
+    ) -> None:
+        import tempfile
+
+        from mania.run_config_io import _paths
+
+        self.root = safe_absolute(config.output.root)
+        self.inputs = (
+            tuple(
+                p
+                for name in type(config).model_fields
+                if name != "output"
+                for p in _paths(getattr(config, name))
+            )
+            + nested
+        )
+        self.overwrite = config.output.overwrite
+        self.prior = self.snapshot()
+        self.previous = (
+            PriorResult(self.root, self.prior.run_id)
+            if self.prior.run_id is not None
+            else None
+        )
+        self.root.parent.mkdir(parents=True, exist_ok=True)
+        self.work = Path(tempfile.mkdtemp(dir=self.root.parent, prefix=".mania-next-"))
+        self.work_stamp = _directory_stamp(self.work)
+        self.retain_work = False
+        cleanup.callback(self._discard_work)
+        self.staged = self.work / "result"
+        self.restore_staged_mode: tuple[_DirectoryStamp, int] | None = None
+        self.staged_config = config.model_copy(
+            update={
+                "output": config.output.model_copy(
+                    update={"root": self.staged, "overwrite": False}
+                )
+            }
+        )
+
+    def _discard_work(self) -> None:
+        import shutil
+
+        if (
+            not self.retain_work
+            and self.work_stamp is not None
+            and _directory_stamp(self.work) == self.work_stamp
+        ):
+            if self.restore_staged_mode is not None:
+                staged, original_mode = self.restore_staged_mode
+                if _directory_stamp(self.staged) == staged:
+                    os.chmod(self.staged, original_mode, follow_symlinks=False)
+            shutil.rmtree(self.work)
+
+    def snapshot(self) -> _DestinationSnapshot:
+        from mania.run_provenance_io import read_run_provenance
+
+        directory = _directory_stamp(self.root)
+        owned = validate_output_root(
+            self.root,
+            inputs=self.inputs,
+            overwrite=self.overwrite,
+            protected_roots=protected_product_roots(),
+        )
+        files = {path: _file_stamp(path) for path in owned}
+        run_id = (
+            read_run_provenance(self.root / "provenance/run_provenance.json").run_id
+            if files
+            else None
+        )
+        if _directory_stamp(self.root) != directory:
+            raise RunPreflightError("Destination changed during inspection")
+        return _DestinationSnapshot(directory, files, run_id)
+
+    @staticmethod
+    def _generation_at(
+        path: Path, directory: _DirectoryStamp | None, run_id: str
+    ) -> bool:
+        from mania.result_readers import read_run_summary
+        from mania.run_provenance_io import read_run_provenance
+
+        try:
+            if directory is None or _directory_stamp(path) != directory:
+                return False
+            owned = validate_output_root(path, inputs=(), overwrite=True)
+            return (
+                path / "summary.json" in owned
+                and read_run_summary(path).run_id == run_id
+                and read_run_provenance(path / "provenance/run_provenance.json").run_id
+                == run_id
+                and _directory_stamp(path) == directory
+            )
+        except (OSError, ValueError):
+            return False
+
+    def publish(
+        self, run_id: str, *, before_commit: Callable[[], None] | None = None
+    ) -> ResultPublication:
+        destination = self.prior.directory
+        staged = _directory_stamp(self.staged)
+        if staged is None:
+            raise RunPreflightError("Staged result directory is missing")
+        if destination is not None and staged.mode != destination.mode:
+            original_mode = staged.mode
+            staged = replace(staged, mode=destination.mode)
+            self.restore_staged_mode = staged, original_mode
+            os.chmod(self.staged, staged.mode, follow_symlinks=False)
+            if _directory_stamp(self.staged) != staged:
+                raise RunPreflightError(
+                    "Could not establish staged result directory mode"
+                )
+        if self.snapshot() != self.prior:
+            raise RunPreflightError("Destination changed during execution")
+        old = self.root.with_name(".mania-prior-" + secrets.token_hex(16))
+        if before_commit is not None:
+            before_commit()
+        if _directory_stamp(self.root) != destination:
+            raise RunPreflightError("Destination changed during execution")
+        previous = self.previous
+        try:
+            if previous is not None:
+                if os.path.lexists(old):
+                    raise OSError("Backup destination is occupied")
+                os.rename(self.root, old)
+                if os.path.lexists(self.root):
+                    raise OSError("Destination is occupied")
+            os.rename(self.staged, self.root)
+            if _directory_stamp(self.root) != staged:
+                raise OSError("Installed result directory changed")
+        except BaseException as exc:
+            outcome = self._reconcile(run_id, staged, old, exc)
+            if not isinstance(exc, (OSError, RunPreflightError, KeyboardInterrupt)):
+                raise
+            if isinstance(outcome, ResultInstallationError):
+                raise outcome from exc
+            return outcome
+        # The new generation is live. Cleanup can only affect the displaced
+        # files and must never turn this commit into an installation failure.
+        if previous is not None:
+            try:
+                self._remove_previous(old)
+            except (OSError, RunPreflightError, KeyboardInterrupt) as exc:
+                return ResultPublication(
+                    self.root,
+                    ResultCleanupWarning(
+                        PriorResult(old, previous.run_id),
+                        str(exc) or "Cleanup interrupted",
+                        interrupted=isinstance(exc, KeyboardInterrupt),
+                    ),
+                )
+        return ResultPublication(self.root)
+
+    def _reconcile(
+        self, run_id: str, staged: _DirectoryStamp, old: Path, exc: BaseException
+    ) -> ResultPublication | ResultInstallationError:
+        # Keep any staged evidence until the directory and archive bindings
+        # establish an outcome, including after an interrupted rollback.
+        self.retain_work = True
+        previous = self.previous
+        displaced = PriorResult(old, previous.run_id) if previous is not None else None
+        directory = self.prior.directory
+        detail = str(exc) or "Installation interrupted"
+        backup = (
+            displaced
+            if displaced is not None
+            and self._generation_at(old, directory, displaced.run_id)
+            else None
+        )
+        if self._generation_at(self.root, staged, run_id):
+            self.retain_work = False
+            warning = (
+                ResultCleanupWarning(backup, f"{detail}. Prior files retained")
+                if backup is not None
+                else None
+            )
+            return ResultPublication(
+                self.root,
+                warning,
+                exc,
+                old if displaced is not None and backup is None else None,
+            )
+
+        pending = self._generation_at(self.staged, staged, run_id)
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        if pending and backup is not None:
+            try:
+                if os.path.lexists(self.root):
+                    raise OSError("Destination is occupied")
+                os.rename(old, self.root)
+            except (OSError, KeyboardInterrupt) as rollback:
+                detail += f". Rollback: {str(rollback) or 'interrupted'}"
+                interrupted = interrupted or isinstance(rollback, KeyboardInterrupt)
+            if not self._generation_at(old, directory, backup.run_id):
+                backup = None
+        retained = (
+            previous
+            if previous is not None
+            and self._generation_at(self.root, directory, previous.run_id)
+            else None
+        )
+        self.retain_work = not pending or (
+            previous is not None and retained is None and backup is None
+        )
+        locations = (self.root, self.staged, old) if self.retain_work else ()
+        return ResultInstallationError(
+            detail,
+            previous=retained,
+            recovery=backup,
+            interrupted=interrupted,
+            unverified_paths=locations,
+        )
+
+    def _remove_previous(self, old: Path) -> None:
+        if _directory_stamp(old) != self.prior.directory:
+            raise OSError(f"Prior directory changed during cleanup: {old}")
+        directories = {old}
+        for path, state in self.prior.files.items():
+            member = safe_absolute(old / path.relative_to(self.root))
+            if _file_stamp(member) != state:
+                raise OSError(f"Prior file changed during cleanup: {member}")
+            member.unlink()
+            directories.update(p for p in member.parents if p.is_relative_to(old))
+        for directory in sorted(directories, reverse=True):
+            if not any(directory.iterdir()):
+                directory.rmdir()
+        if old.exists():
+            raise OSError("Additional paths under the prior generation were preserved")

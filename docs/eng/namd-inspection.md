@@ -1,6 +1,86 @@
 # NAMD input inspection and external subsets
 
+[Conditional exports and prepared segments](reconstruction.md) describes the separate Exploratory run configurations v6 and v5. Conditional runs have no method presets.
+
 Use this source build of Core with the approved MDAnalysis extra. `mania inspect` reads one explicit PSF and one DCD independently. Its report distinguishes topology, coordinate-slot order, chemistry, frame lineage, physical time and PBC suitability. A report contains observations and recovery actions. For a verified derivative, choose an explicit Exploratory time policy.
+
+<a id="native-preparation"></a>
+## Prepare a full native NAMD 3.0.3 trajectory
+
+Use one original full-system PSF, its initialization PDB, its single original DCD, a literal configuration, the complete NAMD log and the parameter files actually declared by that configuration. Give each independent run its own input, evidence and result directory. This profile covers fresh production starting at step zero with a positive `numsteps`. A final or restart `.coor` is an output. The local topology and trajectory must have the supported .psf and .dcd suffixes. The initialization check compares ordered atom and residue names, residue numbers and insertion codes, and segment identity where the files establish it. PDB chain labels and PSF segment names have distinct meanings. Unresolvable residue numbering or segment identity blocks the order claim. Independent clock evidence remains in the draft. Exports and multi-segment inputs have separate evidence requirements. [Export inspection](#synthetic) · [Segment verification](#verified-segments)
+
+### Synthetic walkthrough
+
+Start in the source directory that matches your installed Core wheel and activate its approved MD environment. The generator creates two artificial archives with five and six atoms, respectively. Their parameter declarations are identical, including a repeated source. The generator explicitly defines type `QO` as oxygen. Supply your own evidence and attribution when reviewing a real assignment. [Synthetic generator](../../examples/prepare_native_fixture.py)
+
+```sh
+set -eu
+source_dir="$PWD"
+lab=$(mktemp -d)
+cd "$lab"
+python -I -B "$source_dir/examples/prepare_native_fixture.py" "$lab/archive"
+for system in sample-a sample-b; do
+  mania prepare-native discover --system "$system" --inputs "$lab/archive/$system" \
+    --parameters "$lab/archive/shared" > "$system-discovery.json"
+  code=0
+  mania prepare-native prepare --system "$system" --inputs "$lab/archive/$system" \
+    --parameters "$lab/archive/shared" --reviewer "fixture operator" \
+    --link-evidence "The fixture generator records the original roles and destinations." \
+    --output "$lab/draft-$system" --results "$lab/results-$system" || code=$?
+  test "$code" -eq 3
+done
+mania prepare-native review --draft "$lab/draft-sample-a/readiness.json" \
+  --type QO --element O --reviewer "fixture operator" \
+  --rationale "The synthetic fixture defines QO as oxygen." --output "$lab/oxygen.json"
+for system in sample-a sample-b; do
+  mania prepare-native resume --draft "$lab/draft-$system/readiness.json" \
+    --review "$lab/oxygen.json" --output "$lab/ready-$system" --results "$lab/results-$system"
+  run_yaml="$lab/ready-$system/RUN.yaml"
+  mania inspect --config "$run_yaml" --preflight --format json > "$system-inspect.json"
+  mania run --config "$run_yaml" --dry-run --format json > "$system-plan.json"
+  mania prepare-native revalidate --config "$run_yaml"
+  test ! -e "$lab/results-$system"
+done
+```
+
+Discovery lists candidates and literal declarations. The first complete scan returns 3 and stores `readiness.txt` and `readiness.json` in the draft directory. Both drafts report 1,000 actual writes and one unresolved atom type. Review one type at a time. Repeat `--review FILE` for several receipts. Resume checks the ordered source identities, citations and scope before reusing a decision and issues a control for each particular PSF. Conflicting definitions, unsupported tokens and missing definitions require source correction. Each invocation publishes into a fresh directory. An interrupted or refused generation leaves earlier generations available.
+
+The v3 readiness draft distinguishes the files seen during preparation from the file identities covered by the reviewer’s source confirmation. The confirmation roster is in `readiness.json` under `source_confirmation.sources`. The chemistry review command reopens the PSF, the ordered parameter files and prior receipts, checks the displayed citations and issues a v2 receipt. Keep the receipt files when resuming a partial draft. Each prepared PSF gets its own v3 element control. Start a fresh `prepare` for older v1 or v2 readiness drafts. An existing v2 chemistry receipt can be reused when its type, ordered sources and citations still match. Candidate v1 chemistry receipts require a fresh human review.
+
+A previously missing file can complete a request whose other source mappings still hold. Its first observation leaves the original reviewer’s roster intact. A blocked retry remembers a newly supplied file even while another required source is missing. To continue, restore the observed bytes or, with all required sources available, verify the current mapping and pass both `--reviewer` and `--link-evidence` to `resume` in a fresh output directory. A renewal attempted while a previously observed required source is absent keeps the earlier confirmation. You can also start a fresh `prepare`.
+
+Each reviewed directory contains `bindings.json`, `time.json`, `elements.json`, `RUN.yaml` and both readiness reports. Preparation runs configured preflight and dry-run on the generated YAML. Both return 0 for each fixture. Read the method roster and deferred checks. Clustering on the fingerprint basis requires fingerprints, and the PCA basis also requires PCA. Opening a saved inspection checks the consistency of those recorded decisions offline. Contacts and static RIN are planned. Rg needs an explicit selection. Periodicity, a valid cell and suitability for an analysis are separate properties. Every periodic frame is checked for readable finite XYZ, cell presence, positive lengths and physically possible angles. Invalid and ambiguous cells have file indexes in the report. The generated system uses `mode: exploratory` and `pbc.mode: unverified`. Scientific qualification remains `SCIENTIFIC_VALIDATION_NOT_PERFORMED`, with `PBC_UNVERIFIED` and `authoritative_release_eligible=false`.
+
+### Historical paths, chemistry and selections
+
+Name the run directory with `--inputs` and the parameter directory with `--parameters`. Use `--config-file` or `--log-file` for an ambiguous directory listing. The complete scan obtains the original configuration location from the invocation. Supply `--original-config /archive/run/input.conf` when the log gives only a relative name and its base is unknown. A literal `cwd` applies in the historical configuration directory. The program treats historical names as evidence and opens only local files in the selected directories. For a preserved subtree use `--directory-bind /archive/run/inputs local-inputs`. For a flattened or renamed source use, for example, `--bind dcdfile dcd/production.dcd local.dcd`. File roles are `structure`, `coordinates`, `dcdfile` and `parameters`. The middle operand is the exact original token. Ambiguous candidates need a specific binding. Supply an attributable `--reviewer` and `--link-evidence` describing the retained mapping for moved sources. A current checksum identifies the available bytes. Historical origin also depends on the retained custody evidence.
+
+Only declared parameter files contribute `MASS` evidence. The review cites the exact type and source lines. The composition inventory uses MDAnalysis protein, water and nucleic selections, reporting nucleic residues under other. A single-atom residue with reviewed or directly assigned Na or Cl qualifies for the default ion inventory. Specify known topology selections with repeated `--component CATEGORY SELECTION` for `ions`, `lipids`, `carbohydrates` or `other`. Each category includes an exact reusable MDAnalysis residue selection, and the all row counts distinct segments across the full system. Partial, overlapping and unmatched residues are unclassified. Zero assigned lipids or carbohydrates with unclassified residues leaves their presence unresolved. Partner analyses also require the controller's explicit partner metadata, time windows and source identity.
+
+Use one leading slash for an absolute historical path. A root beginning with `//` is ambiguous in a declaration, log record, historical base or relocation override. Equivalent relative spellings such as `direct.prm` and `./direct.prm` can name the same file. Repeated declarations preserve their lines and order. A truncated DCD title alone cannot distinguish full filenames with the same prefix. Reserved log claims about the engine, configuration, input roles, selection or continuation must use the supported syntax. A malformed claim such as `Info:DCD SELECTION protein` blocks the affected proof. Ordinary logs, supported node-zero forms and valid periodic checkpoint output remain usable.
+
+### Literal and verification limits
+
+The following case-insensitive directives accept one literal value, except for the three-component cell vectors and origin. Each `parameters` occurrence contributes a file in its original position. The two scaling spellings name a single field. Use finite decimal literals of at most 40 characters, integer counts and boolean literals (`on/off`, `yes/no`, `true/false`, `1/0`). Use one statement per line, optionally followed by a plain comment or terminal `;#` comment. Executable Tcl, substitutions, continuations, repeated singletons, multiple configuration files, a scripted `run` and restart initialization are outside this profile.
+
+```text
+structure coordinates parameters paraTypeCharmm cwd outputname dcdfile
+firsttimestep numsteps timestep dcdfreq seed outputenergies restartfreq
+binaryoutput restartname binaryrestart DCDUnitCell
+exclude oneFourScaling 1-4scaling cutoff switching switchdist pairlistdist
+stepspercycle PME PMETolerance PMEGridSpacing fullElectFrequency nonbondedFreq
+GPUresident rigidBonds
+cellBasisVector1 cellBasisVector2 cellBasisVector3 cellOrigin wrapAll temperature
+langevin langevinDamping langevinTemp langevinHydrogen useGroupPressure
+useFlexibleCell useConstantArea langevinPiston langevinPistonTarget
+langevinPistonPeriod langevinPistonDecay langevinPistonTemp
+```
+
+For an omitted `firsttimestep`, the 3.0.3 default of zero needs agreement from the versioned log, first write, DCD header and full write sequence. The raw DCD timestep must equal the NAMD AKMA value rounded once to binary32. The scientific clock uses decimal step × timestep in fs ÷ 1,000 for ps. In this example file index 0 is step 50,000 at 100 ps. Index 999 is step 50,000,000 at 100,000 ps. Production lasts 100 ns and the saved span is 99.9 ns. [NAMD 3.0.3 timestep parameters](https://www.ks.uiuc.edu/Research/namd/current/ug/node37.html) · [Configuration base and ordered parameters](https://www.ks.uiuc.edu/Research/namd/current/ug/node12.html)
+
+Discovery reads directory entries and configuration text. Bounded preflight and dry-run read metadata, check control digests and sizes, and inspect topology selections. They defer full source hashing and coordinate verification. Preparation, explicit revalidation, runtime attachment and native result validation reopen the sources. A later same-length change can pass bounded preflight and fail full verification. The text limits are 1 MiB per configuration, 512 MiB per log, 16 KiB per configuration or log line, and 80 MiB per native JSON evidence record. Exceeding a limit blocks verification. Every admitted DCD frame is checked. No coordinates are transformed by preparation.
+
+[Русский](../rus/namd-inspection.md#native-preparation)
 
 <a id="synthetic"></a>
 ## Reproduce the synthetic example
@@ -31,7 +111,7 @@ The ordinary reader samples up to the first five and the final DCD frame. Empty 
 <a id="export"></a>
 ## Preserve the external export
 
-For an external VMD export, start from trusted original NAMD coordinates in PSF order, preserve the actual tool version and keep the original literal configuration and writes log. Use empty `prepared/` and `export/` directories in a **fresh** independent workspace with the original files under `raw/`. This illustrative VMD console recipe selects the two isolated atoms by their source indices and exports every frame. MANIA never runs these commands. The external VMD step was not exercised in the synthetic tests. The tests independently generated and re-read actual PSF/DCD bytes. [VMD atom selection](https://www-s.ks.uiuc.edu/Research/vmd/vmd-1.9.4/ug/node123.html) · [VMD trajectory export](https://www.ks.uiuc.edu/Research/vmd/current/ug/node121.html)
+For an external VMD export, start from trusted original NAMD coordinates in PSF order, preserve the actual tool version and keep the original literal configuration and writes log. Use empty `prepared/` and `export/` directories in a **fresh** independent workspace with the original files under `raw/`. This illustrative VMD console recipe selects the two isolated atoms by their source indices and exports every frame. MANIA never runs these commands. The external VMD step was not exercised in the synthetic tests. The tests independently generated and re-read actual PSF/DCD bytes. [VMD atom selection](https://www.ks.uiuc.edu/Research/vmd/vmd-1.9.4/ug/node123.html) · [VMD trajectory export](https://www.ks.uiuc.edu/Research/vmd/vmd-1.9.4/ug/node122.html)
 
 ```tcl
 set m [mol new raw/original.psf type psf waitfor all]

@@ -30,7 +30,9 @@ from mania.output_paths import (
     require_input_files,
     validate_output_root,
 )
+from mania.preprocessing.namd_native_control import NativePlanEvidence
 from mania.run_config import (
+    CONDITIONAL_CONFIGS,
     METHOD_IDS,
     QC,
     RMSD,
@@ -130,7 +132,12 @@ class VerifiedSegmentPlan(FrameOnlyPlan):
 class RunPlan(RunModel):
     _frame_only_source_paths: tuple[Path, ...] = PrivateAttr(default=())
     schema_version: Literal[
-        "mania.run_plan.v1", "mania.run_plan.v2", "mania.run_plan.v3"
+        "mania.run_plan.v1",
+        "mania.run_plan.v2",
+        "mania.run_plan.v3",
+        "mania.run_plan.v4",
+        "mania.run_plan.v5",
+        "mania.run_plan.v6",
     ] = "mania.run_plan.v1"
     kind: Literal["mania_run_plan"] = "mania_run_plan"
     project: str
@@ -156,6 +163,9 @@ class RunPlan(RunModel):
         | None
     ) = None
 
+    native_preparation: NativePlanEvidence | None = None
+    conditional: dict[str, Any] | None = None
+
     verified_segment_inputs: (
         Annotated[
             tuple[VerifiedSegmentPlan, ...],
@@ -170,7 +180,32 @@ class RunPlan(RunModel):
     def _plan_schema(cls, value: object) -> object:
         if isinstance(value, dict):
             schema = value.get("schema_version", "mania.run_plan.v1")
-            if schema != "mania.run_plan.v3" and "verified_segment_inputs" in value:
+            if (schema == "mania.run_plan.v4") != ("native_preparation" in value):
+                raise ValueError(
+                    "Native preparation evidence requires mania.run_plan.v4"
+                )
+            native = value.get("native_preparation")
+            if schema == "mania.run_plan.v4" and isinstance(native, dict):
+                if (
+                    not {"verification", "warnings"} <= native.keys()
+                    or native.get("authoritative_release_eligible") is not False
+                ):
+                    raise ValueError(
+                        "Native plan requires explicit verification and qualification"
+                    )
+            if schema == "mania.run_plan.v4" and "frame_only_inputs" in value:
+                raise ValueError("Derived inputs conflict with native preparation")
+            if (schema == "mania.run_plan.v5") != ("conditional" in value):
+                raise ValueError("Conditional plan evidence requires v5")
+            if (
+                schema in {"mania.run_plan.v5", "mania.run_plan.v6"}
+                and "frame_only_inputs" in value
+            ):
+                raise ValueError("Frame-only evidence conflicts with this scope")
+            if (
+                schema not in {"mania.run_plan.v3", "mania.run_plan.v6"}
+                and "verified_segment_inputs" in value
+            ):
                 raise ValueError("Verified segment inputs require mania.run_plan.v3")
             if schema == "mania.run_plan.v3" and not value.get(
                 "verified_segment_inputs"
@@ -186,17 +221,95 @@ class RunPlan(RunModel):
     def _frame_only_plan(self) -> RunPlan:
         config = self.effective_parameters
         expected_schema = (
-            "mania.run_plan.v3"
+            "mania.run_plan.v5"
+            if config.schema_version in CONDITIONAL_CONFIGS
+            else "mania.run_plan.v6"
+            if config.schema_version == "mania.run_config.v5"
+            else "mania.run_plan.v3"
             if config.has_verified_segments
             else "mania.run_plan.v2"
             if config.schema_version == "mania.run_config.v2"
+            else "mania.run_plan.v4"
+            if config.schema_version == "mania.run_config.v3"
             else "mania.run_plan.v1"
         )
         if self.schema_version != expected_schema:
             raise ValueError(
                 "Plan schema conflicts with the effective configuration schema"
             )
+        if config.schema_version == "mania.run_config.v3":
+            from mania.preprocessing.namd_native_control import validate_native_roster
+            from mania.run_config import NativeAuthority, _path
+            from mania.run_config_io import _distinct_trajectory_roles
+
+            system = config.systems[0]
+            evidence = self.native_preparation
+            authority = system.namd_authority
+            identities = (system.identity(config.project),)
+            expected_methods = _input_statuses(config, system)
+            if (
+                not evidence
+                or not isinstance(authority, NativeAuthority)
+                or evidence.bindings_sha256 != authority.bindings_sha256
+                or self.project != config.project
+                or self.mode != config.mode
+                or self.input_identities != identities
+                or self.path_identity_map != _path_map(identities)
+                or self.selected_extensions
+                or tuple(m.model_dump(mode="json") for m in self.methods)
+                != tuple(m.model_dump(mode="json") for m in expected_methods)
+                or self.unverified_conditions
+                != _unverified_conditions(config, identities, expected_methods, [], [])
+            ):
+                raise ValueError("Native plan identity, methods or evidence disagree")
+            roots = tuple(
+                _path(p)
+                for p in (authority.source_directory, authority.parameter_directory)
+            )
+            controls = (
+                authority.bindings_path,
+                authority.time_path,
+                authority.elements_path,
+            )
+            if (
+                any(not p.is_absolute() or p == p.parent for p in roots)
+                or not all(
+                    p.is_relative_to(roots[0])
+                    for p in (system.topology, *system.trajectories)
+                )
+                or len(set(controls)) != len(controls)
+                or any(
+                    not p.is_absolute() or any(p.is_relative_to(root) for root in roots)
+                    for p in controls
+                )
+            ):
+                raise ValueError(
+                    "Native roles contradict the selected source directories"
+                )
+            _distinct_trajectory_roles(config)
+            validate_native_roster(config, system, self.methods, evidence)
         from mania.preprocessing.frame_evidence import resolve_frame_indexes
+
+        if self.schema_version in {"mania.run_plan.v5", "mania.run_plan.v6"}:
+            system = config.systems[0]
+            identities = (system.identity(config.project),)
+            if (
+                self.project != config.project
+                or self.mode != config.mode
+                or self.input_identities != identities
+                or self.path_identity_map != _path_map(identities)
+                or self.methods != _input_statuses(config, system)
+                or self.expected_artifacts
+                != _expected_artifacts(config, self.path_identity_map, self.methods)
+                or self.selected_extensions
+            ):
+                raise ValueError(
+                    "Plan differs from configured input, methods or outputs"
+                )
+            if system.reconstruction and self.conditional != _conditional_plan(
+                config, self.methods
+            ):
+                raise ValueError("Plan differs from conditional decision")
 
         for roster, systems in (
             (self.frame_only_inputs or (), (s for s in config.systems if s.frame_only)),
@@ -225,6 +338,10 @@ class RunPlan(RunModel):
     @model_serializer(mode="wrap")
     def _wire_plan(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         payload = cast(dict[str, object], handler(self))
+        if self.conditional is None:
+            payload.pop("conditional", None)
+        if self.native_preparation is None:
+            payload.pop("native_preparation", None)
         if self.frame_only_inputs is None:
             payload.pop("frame_only_inputs", None)
         if self.verified_segment_inputs is None:
@@ -334,7 +451,9 @@ def _missing_inputs(
             "Use ordered generic RMSD selections."
         )
         return
-    if frame_only or (system is not None and system.frame_only):
+    if frame_only or (
+        system is not None and (system.frame_only or system.reconstruction)
+    ):
         if name in (
             "physical_windows",
             "lipid_contacts",
@@ -457,6 +576,17 @@ def inspect_method_requirements(
     return tuple(result)
 
 
+def _method_dependencies(name: str, option: Method) -> tuple[str, ...]:
+    dependencies = DEPENDENCIES.get(name, ())
+    if (
+        name == "clustering"
+        and isinstance(option, Clustering)
+        and option.basis == "pca"
+    ):
+        return (*dependencies, "pca")
+    return dependencies
+
+
 def _input_statuses(config: RunConfig, system: System) -> tuple[MethodStatus, ...]:
     options = merge_methods(config, system)
     origins = {name: _origin(config, system, name) for name in options}
@@ -498,13 +628,7 @@ def _input_statuses(config: RunConfig, system: System) -> tuple[MethodStatus, ..
     ]
     while pending:
         name = pending.pop()
-        deps = DEPENDENCIES.get(name, ())
-        if (
-            name == "clustering"
-            and isinstance(options[name], Clustering)
-            and cast(Clustering, options[name]).basis == "pca"
-        ):
-            deps = (*deps, "pca")
+        deps = _method_dependencies(name, options[name])
         for dependency in deps:
             if dependency in options and not options[dependency].enabled:
                 raise RunConfigError(
@@ -550,13 +674,7 @@ def _input_statuses(config: RunConfig, system: System) -> tuple[MethodStatus, ..
                 automatic=auto_rg,
                 include_failed_frames=getattr(option, "include_failed_frames", True),
             )
-        deps = DEPENDENCIES.get(name, ())
-        if (
-            name == "clustering"
-            and isinstance(option, Clustering)
-            and option.basis == "pca"
-        ):
-            deps = (*deps, "pca")
+        deps = _method_dependencies(name, option)
         statuses.append(
             MethodStatus(
                 method_id=cast(MethodID, name),
@@ -645,6 +763,17 @@ def _frame_only_groups(config: RunConfig) -> None:
                 )
 
 
+def _path_map(identities: tuple[InputIdentity, ...]) -> tuple[PathIdentity, ...]:
+    return tuple(
+        PathIdentity(
+            system_token=p.system_token,
+            trajectory_token=p.trajectory_token,
+            input_identity=p.input_identity,
+        )
+        for p in identity_paths(identities)
+    )
+
+
 def build_run_plan(config: RunConfig) -> RunPlan:
     from mania.scientific_qualification import consumption
 
@@ -654,9 +783,26 @@ def build_run_plan(config: RunConfig) -> RunPlan:
         return _build_run_plan(config)
 
 
+def _conditional_plan(
+    config: RunConfig, statuses: tuple[MethodStatus, ...]
+) -> dict[str, Any]:
+    from mania.preprocessing.namd_reconstruction import (
+        classification,
+        decisions,
+        require_decisions,
+    )
+
+    checks = decisions(config, statuses)
+    require_decisions(checks)
+    return {
+        **classification(config),
+        "eligibility": [row.model_dump(mode="json") for row in checks],
+    }
+
+
 def _build_run_plan(config: RunConfig) -> RunPlan:
     """Validate bounded inputs and scope; never calculate or create outputs."""
-    from mania.run_config_io import _bind, _paths, _reject_frame_only_role_aliases
+    from mania.run_config_io import _bind, _paths, _reject_trajectory_role_aliases
 
     if type(config) is not RunConfig:
         raise RunConfigError("A validated RunConfig is required")
@@ -674,7 +820,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
             raise RunPreflightError(f"Missing required authority: {exc}") from exc
         raise RunConfigError(str(exc)) from exc
     config._config_path = source_config_path
-    _reject_frame_only_role_aliases(config)
+    _reject_trajectory_role_aliases(config)
     inputs = tuple(
         p
         for name in type(config).model_fields
@@ -686,25 +832,38 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
     )
     selected = _selected(config)
     identities = tuple(s.identity(config.project) for s in config.systems)
-    mapping = tuple(
-        PathIdentity(
-            system_token=p.system_token,
-            trajectory_token=p.trajectory_token,
-            input_identity=p.input_identity,
-        )
-        for p in identity_paths(identities)
-    )
+    mapping = _path_map(identities)
     statuses = tuple(
         status
         for system in config.systems
         for status in _input_statuses(config, system)
     )
-    frame_only = config.schema_version == "mania.run_config.v2"
+    frame_only = config.schema_version in {"mania.run_config.v2", "mania.run_config.v5"}
     _frame_only_groups(config)
     nested_paths: tuple[Path, ...] = ()
     field_directories: tuple[Path, ...] = ()
     frame_only_inputs: list[FrameOnlyPlan] = []
     verified_inputs: list[VerifiedSegmentPlan] = []
+    native_preparation = None
+    if config.systems[0].reconstruction:
+        from mania.preprocessing.namd_reconstruction import bounded
+
+        nested_paths = bounded(config)
+    if config.schema_version == "mania.run_config.v3":
+        from mania.preprocessing.namd_native_control import plan_evidence
+
+        native_preparation, nested_paths = plan_evidence(
+            config, config.systems[0], statuses
+        )
+        auth = config.systems[0].namd_authority
+        from mania.run_config import NativeAuthority
+
+        assert isinstance(auth, NativeAuthority)
+        field_directories = (
+            Path(auth.source_directory),
+            Path(auth.parameter_directory),
+            auth.bindings_path.parent,
+        )
     if frame_only:
         from mania.preprocessing.frame_evidence import _resolve_derived_selection
         from mania.preprocessing.namd_runtime import (
@@ -776,13 +935,17 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
                 )
             ),
         )
+    if config.schema_version == "mania.run_config.v6":
+        nested_paths += validate_authorities(
+            config, bounded_trajectory_paths=config.systems[0].trajectories
+        )
     validate_output_root(
         config.output.root,
         inputs=require_input_files((*inputs, *nested_paths)),
         overwrite=config.output.overwrite,
         protected_roots=(*protected_product_roots(), *field_directories),
     )
-    if not frame_only:
+    if not frame_only and config.schema_version != "mania.run_config.v6":
         validate_authorities(config)
     groups = []
     for method_id, definitions in (
@@ -826,6 +989,90 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
             )
         )
     statuses = (*statuses, *groups)
+    unverified = _unverified_conditions(
+        config, identities, statuses, frame_only_inputs, verified_inputs
+    )
+    retention = any(
+        s.status == "planned"
+        and s.method_id
+        in (
+            "temporal_rin",
+            "fingerprints",
+            "pca",
+            "clustering",
+            "physical_windows",
+            "lipid_contacts",
+            "glycan_contacts",
+            "replay",
+            "replica_aggregation",
+        )
+        for s in statuses
+    )
+    effective = config.model_copy(
+        update={
+            "output": config.output.model_copy(
+                update={"retain_perframe": config.output.retain_perframe or retention}
+            )
+        }
+    )
+    expected = _expected_artifacts(effective, mapping, statuses)
+    hash_bytes = None
+    if config.reproducibility.checksum_mode == "sha256":
+        from mania.preprocessing.run_execution import configured_input_files
+
+        hash_bytes = 2 * sum(p.stat().st_size for p in configured_input_files(config))
+    version_fields: dict[str, Any] = (
+        {
+            "schema_version": "mania.run_plan.v2",
+            "frame_only_inputs": tuple(frame_only_inputs),
+        }
+        if frame_only
+        else {}
+    )
+    if config.systems[0].reconstruction:
+        version_fields.update(
+            schema_version="mania.run_plan.v5",
+            conditional=_conditional_plan(config, statuses),
+        )
+    if native_preparation:
+        version_fields.update(
+            schema_version="mania.run_plan.v4", native_preparation=native_preparation
+        )
+    if verified_inputs:
+        version_fields["schema_version"] = (
+            "mania.run_plan.v6"
+            if config.systems[0].preparation
+            else "mania.run_plan.v3"
+        )
+        version_fields["verified_segment_inputs"] = tuple(verified_inputs)
+        if not frame_only_inputs:
+            version_fields.pop("frame_only_inputs")
+    plan = RunPlan(
+        **version_fields,
+        project=config.project,
+        mode=config.mode,
+        input_identities=identities,
+        path_identity_map=mapping,
+        methods=statuses,
+        effective_parameters=effective,
+        selected_extensions=selected,
+        expected_artifacts=expected,
+        unverified_conditions=unverified,
+        resource_estimate=ResourceEstimate(hash_io_bytes=hash_bytes),
+    )
+    plan._frame_only_source_paths = tuple(
+        dict.fromkeys((*nested_paths, *field_directories))
+    )
+    return plan
+
+
+def _unverified_conditions(
+    config: RunConfig,
+    identities: tuple[InputIdentity, ...],
+    statuses: tuple[MethodStatus, ...],
+    frame_only_inputs: list[FrameOnlyPlan],
+    verified_inputs: list[VerifiedSegmentPlan],
+) -> tuple[UnverifiedCondition, ...]:
     unverified = tuple(
         UnverifiedCondition(property=prop, input_identity=identity, reason=reason)
         for identity, system in zip(identities, config.systems, strict=True)
@@ -906,65 +1153,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
             for s in config.systems
             if s.pbc.mode == "unverified"
         )
-    retention = any(
-        s.status == "planned"
-        and s.method_id
-        in (
-            "temporal_rin",
-            "fingerprints",
-            "pca",
-            "clustering",
-            "physical_windows",
-            "lipid_contacts",
-            "glycan_contacts",
-            "replay",
-            "replica_aggregation",
-        )
-        for s in statuses
-    )
-    effective = config.model_copy(
-        update={
-            "output": config.output.model_copy(
-                update={"retain_perframe": config.output.retain_perframe or retention}
-            )
-        }
-    )
-    expected = _expected_artifacts(effective, mapping, statuses)
-    hash_bytes = None
-    if config.reproducibility.checksum_mode == "sha256":
-        from mania.preprocessing.run_execution import configured_input_files
-
-        hash_bytes = 2 * sum(p.stat().st_size for p in configured_input_files(config))
-    version_fields: dict[str, Any] = (
-        {
-            "schema_version": "mania.run_plan.v2",
-            "frame_only_inputs": tuple(frame_only_inputs),
-        }
-        if frame_only
-        else {}
-    )
-    if verified_inputs:
-        version_fields["schema_version"] = "mania.run_plan.v3"
-        version_fields["verified_segment_inputs"] = tuple(verified_inputs)
-        if not frame_only_inputs:
-            version_fields.pop("frame_only_inputs")
-    plan = RunPlan(
-        **version_fields,
-        project=config.project,
-        mode=config.mode,
-        input_identities=identities,
-        path_identity_map=mapping,
-        methods=statuses,
-        effective_parameters=effective,
-        selected_extensions=selected,
-        expected_artifacts=expected,
-        unverified_conditions=unverified,
-        resource_estimate=ResourceEstimate(hash_io_bytes=hash_bytes),
-    )
-    plan._frame_only_source_paths = tuple(
-        dict.fromkeys((*nested_paths, *field_directories))
-    )
-    return plan
+    return unverified
 
 
 def _expected_artifacts(
@@ -974,7 +1163,7 @@ def _expected_artifacts(
 ) -> tuple[ExpectedArtifact, ...]:
     from mania.run_provenance import uses_time_aware_provenance
 
-    frame_only = config.schema_version == "mania.run_config.v2"
+    frame_only = config.schema_version in {"mania.run_config.v2", "mania.run_config.v5"}
     records = [
         ExpectedArtifact(
             role=role, path=path, schema_version=schema, producer_method="controller"
@@ -984,16 +1173,26 @@ def _expected_artifacts(
             (
                 "run_plan",
                 "run_plan.json",
-                "mania.run_plan.v3"
+                "mania.run_plan.v5"
+                if config.systems[0].reconstruction
+                else "mania.run_plan.v6"
+                if config.systems[0].preparation
+                else "mania.run_plan.v3"
                 if config.has_verified_segments
                 else "mania.run_plan.v2"
                 if frame_only
+                else "mania.run_plan.v4"
+                if config.schema_version == "mania.run_config.v3"
                 else "mania.run_plan.v1",
             ),
             (
                 "run_summary",
                 "summary.json",
-                "mania.run_summary.v4"
+                "mania.run_summary.v5"
+                if config.systems[0].reconstruction
+                else "mania.run_summary.v6"
+                if config.systems[0].preparation
+                else "mania.run_summary.v4"
                 if config.has_verified_segments
                 else "mania.run_summary.v3"
                 if frame_only
@@ -1005,7 +1204,13 @@ def _expected_artifacts(
             (
                 "run_provenance",
                 "provenance/run_provenance.json",
-                "mania.run_provenance.v0.4"
+                "mania.run_provenance.v0.7"
+                if config.systems[0].reconstruction
+                else "mania.run_provenance.v0.8"
+                if config.systems[0].preparation
+                else "mania.run_provenance.v0.6"
+                if config.schema_version == "mania.run_config.v3"
+                else "mania.run_provenance.v0.4"
                 if uses_time_aware_provenance(config)
                 else "mania.run_provenance.v0.3"
                 if frame_only
@@ -1191,6 +1396,15 @@ def _expected_artifacts(
                         )
                     )
     for position, system in zip(mapping, config.systems, strict=True):
+        if system.reconstruction:
+            records.append(
+                ExpectedArtifact(
+                    role="local_observations",
+                    path=position.directory + "/preprocessing/local_observations.json",
+                    schema_version="mania.local_observations.v1",
+                    producer_method="controller",
+                )
+            )
         if system.derived_input:
             records.append(
                 ExpectedArtifact(

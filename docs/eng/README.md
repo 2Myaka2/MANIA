@@ -11,6 +11,8 @@ Start with [Quickstart](quickstart.md), then [Modes](modes.md),
 | Install and run a synthetic tutorial outside the repository | [Quickstart](quickstart.md) |
 | Inspect a plan, run, interpret exit codes | [Commands](commands.md) |
 | Inspect a NAMD PSF/DCD, verify an export or run frame-only Exploratory | [NAMD input inspection](namd-inspection.md) |
+| Test a hypothesis about exported slots without a parent trajectory | [Export diagnostics](diagnose-export.md) |
+| Assess an acknowledged map or verify translated coordinates | [Conditional exports and prepared segments](reconstruction.md) |
 | Reconstruct the physical time of one NAMD export | [Verified segments and runnable example](namd-inspection.md#verified-segments) |
 | Describe inputs, selections, time and scientific authorities | [Configuration](configuration.md) |
 | Choose Basic, Custom, Full or Exploratory | [Modes](modes.md) |

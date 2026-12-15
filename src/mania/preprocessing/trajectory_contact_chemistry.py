@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from mania.preprocessing.trajectory_interaction_geometry import (
     AromaticRingGeometry,
     Coordinate,
+    aromatic_pi_distance_allowed,
     build_aromatic_ring_geometry,
+    cation_pi_distance_allowed,
     coordinate_angle_deg,
     coordinate_distance,
     detect_aromatic_pi_geometry,
@@ -56,6 +58,28 @@ VDW_MAX_HEAVY_ATOM_DISTANCE_A = 4.5
 HYDROPHOBIC_MAX_CB_DISTANCE_A = 5.0
 IONIC_MAX_CHARGED_ATOM_DISTANCE_A = 6.0
 SALT_BRIDGE_MAX_CHARGED_ATOM_DISTANCE_A = 4.0
+
+_CHEMISTRY_MAX_DISTANCE_A = {
+    "hbond": HBOND_MAX_DONOR_ACCEPTOR_DISTANCE_A,
+    "disulfide": DISULFIDE_MAX_SG_DISTANCE_A,
+    "hydrophobic": HYDROPHOBIC_MAX_CB_DISTANCE_A,
+    "ionic": IONIC_MAX_CHARGED_ATOM_DISTANCE_A,
+    "salt_bridge": SALT_BRIDGE_MAX_CHARGED_ATOM_DISTANCE_A,
+}
+
+
+def typed_contact_distance_allowed(edge_type: str, distance_A: float) -> bool:
+    """Check the distance component of the producing interaction's contract."""
+    if edge_type == "vdw":
+        return (
+            VDW_MIN_HEAVY_ATOM_DISTANCE_A <= distance_A <= VDW_MAX_HEAVY_ATOM_DISTANCE_A
+        )
+    if edge_type == "aromatic_pi":
+        return aromatic_pi_distance_allowed(distance_A)
+    if edge_type == "cation_pi":
+        return cation_pi_distance_allowed(distance_A)
+    return distance_A <= _CHEMISTRY_MAX_DISTANCE_A[edge_type]
+
 
 _HYDROPHOBIC_RESNAMES = frozenset(
     {"ALA", "VAL", "ILE", "LEU", "MET", "PHE", "TRP", "PRO", "TYR"}
@@ -252,7 +276,7 @@ def _hbond_observations(
                         donor_coordinate,
                         acceptor_coordinate,
                     )
-                    if distance > HBOND_MAX_DONOR_ACCEPTOR_DISTANCE_A:
+                    if not typed_contact_distance_allowed("hbond", distance):
                         continue
                     if not any(
                         (
@@ -312,18 +336,17 @@ def _pair_semantics(
 
     if source.resname.upper() == target.resname.upper() == "CYS":
         sg_distance = _named_atom_distance(source_atoms, target_atoms, "SG", "SG")
-        if sg_distance is not None and sg_distance <= DISULFIDE_MAX_SG_DISTANCE_A:
+        if sg_distance is not None and typed_contact_distance_allowed(
+            "disulfide", sg_distance
+        ):
             detected.append(("disulfide", sg_distance))
 
     heavy_distance = _minimum_coordinate_distance(
         _heavy_coordinates(source),
         _heavy_coordinates(target),
     )
-    if (
-        heavy_distance is not None
-        and VDW_MIN_HEAVY_ATOM_DISTANCE_A
-        <= heavy_distance
-        <= VDW_MAX_HEAVY_ATOM_DISTANCE_A
+    if heavy_distance is not None and typed_contact_distance_allowed(
+        "vdw", heavy_distance
     ):
         detected.append(("vdw", heavy_distance))
 
@@ -332,7 +355,9 @@ def _pair_semantics(
         and target.resname.upper() in _HYDROPHOBIC_RESNAMES
     ):
         cb_distance = _named_atom_distance(source_atoms, target_atoms, "CB", "CB")
-        if cb_distance is not None and cb_distance <= HYDROPHOBIC_MAX_CB_DISTANCE_A:
+        if cb_distance is not None and typed_contact_distance_allowed(
+            "hydrophobic", cb_distance
+        ):
             detected.append(("hydrophobic", cb_distance))
 
     ionic_distance = _opposite_charge_distance(
@@ -341,9 +366,8 @@ def _pair_semantics(
         positive_atoms=_POSITIVE_CHARGED_ATOMS,
         negative_atoms=_NEGATIVE_CHARGED_ATOMS,
     )
-    if (
-        ionic_distance is not None
-        and ionic_distance <= IONIC_MAX_CHARGED_ATOM_DISTANCE_A
+    if ionic_distance is not None and typed_contact_distance_allowed(
+        "ionic", ionic_distance
     ):
         detected.append(("ionic", ionic_distance))
 
@@ -353,9 +377,8 @@ def _pair_semantics(
         positive_atoms=_SALT_BRIDGE_POSITIVE_ATOMS,
         negative_atoms=_SALT_BRIDGE_NEGATIVE_ATOMS,
     )
-    if (
-        salt_bridge_distance is not None
-        and salt_bridge_distance <= SALT_BRIDGE_MAX_CHARGED_ATOM_DISTANCE_A
+    if salt_bridge_distance is not None and typed_contact_distance_allowed(
+        "salt_bridge", salt_bridge_distance
     ):
         detected.append(("salt_bridge", salt_bridge_distance))
     return tuple(detected)

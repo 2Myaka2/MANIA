@@ -13,7 +13,7 @@ from itertools import pairwise
 from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypedDict, cast
 
 from pydantic import Field, field_validator, model_validator
 
@@ -30,6 +30,7 @@ from mania.preprocessing.namd_authority import (
     derive_time,
     literal_config,
     read_control,
+    require_namd_input_formats,
     source_identity,
     validate_elements,
     validate_time,
@@ -46,6 +47,8 @@ if TYPE_CHECKING:
         DerivedTopologyRecord,
         SegmentedTopologyRecord,
     )
+    from mania.preprocessing.namd_native_evidence import NativeElements
+    from mania.preprocessing.namd_prepared import Preparation
     from mania.preprocessing.namd_segments import LineageRecord
     from mania.preprocessing.physical_time_sampling import (
         ResolvedPhysicalTimeSamplingPlan,
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
 class NAMDControlPaths:
     elements: Path
     time: Path
+    native_system: System | None = None
 
 
 class _DerivedFileOptions(TypedDict):
@@ -120,8 +124,7 @@ def apply_namd_authority(
     controls: NAMDControlPaths,
 ) -> None:
     """Validate everything before attaching explicit elements/time in memory."""
-    if psf.suffix.lower() != ".psf" or dcd.suffix.lower() != ".dcd":
-        raise ValueError("NAMD authority requires explicit PSF/DCD inputs")
+    require_namd_input_formats(psf, dcd)
     if getattr(universe.trajectory, "format", None) != "DCD":
         raise ValueError("NAMD authority requires a single DCD reader")
     if universe.trajectory.transformations:
@@ -131,6 +134,36 @@ def apply_namd_authority(
         or Path(universe.trajectory.filename).resolve() != dcd.resolve()
     ):
         raise ValueError("Runtime source paths differ from authority inputs")
+    if controls.native_system is not None:
+        from mania.preprocessing.namd_native_control import reopen
+
+        system = controls.native_system
+        auth = system.namd_authority
+        if auth is None or (psf, dcd, controls.elements, controls.time) != (
+            system.topology,
+            system.trajectories[0],
+            auth.elements_path,
+            auth.time_path,
+        ):
+            raise ValueError("Native runtime and configured control roles differ")
+        _, native_elements, native_time = reopen(system, full=True)
+        header = universe.trajectory._file.header
+        actual = (
+            len(universe.trajectory),
+            len(universe.atoms),
+            header["istart"],
+            header["nsavc"],
+            header["delta"],
+        )
+        h = native_time.header
+        if actual != (h.frame_count, h.atom_count, h.istart, h.nsavc, h.delta_akma):
+            raise ValueError("Actual open native reader differs from verified header")
+        _attach_frame_only_elements(universe, native_elements)
+        exact = native_time.scientific_times_ps
+        universe.trajectory.add_transformations(
+            _AuthoritativeTime(tuple(map(float, exact)), exact)
+        )
+        return
     elements = read_control(controls.elements, ElementControl)
     time = read_control(controls.time, TimeControl)
     lookup = validate_elements(elements, psf)
@@ -177,6 +210,7 @@ class FrameOnlyBindings:
     _verified_coordinates: bool
     lineage: LineageRecord | None = None
     raw_dcd: InspectionDCD | None = None
+    preparation: Preparation | None = None
 
     @property
     def paths(self) -> tuple[Path, ...]:
@@ -257,7 +291,9 @@ def _bound_dcd_file(universe: Any, system: System, raw_type: type) -> Any:
     return raw
 
 
-def _attach_frame_only_elements(universe: Any, elements: ElementControl) -> None:
+def _attach_frame_only_elements(
+    universe: Any, elements: ElementControl | NativeElements
+) -> None:
     types = tuple(str(t) for t in universe.atoms.types)
     if dict(Counter(types)) != elements.used_type_counts:
         raise RunPreflightError(
@@ -293,6 +329,20 @@ def _frame_only_bindings(
         recheck_derived_topology_bindings,
     )
 
+    if system.preparation:
+        from mania.preprocessing.namd_prepared import prepared_bindings
+
+        try:
+            return prepared_bindings(
+                system,
+                universe,
+                full=verification == "full",
+                excluded_paths=excluded_paths,
+                opened_states=opened_states,
+                target_reader=target_reader,
+            )
+        except (ValueError, OSError, ArithmeticError, RuntimeError, EOFError) as exc:
+            raise RunPreflightError(f"Prepared segment chain: {exc}") from exc
     policy = system.namd_input
     if policy is None:
         raise RunPreflightError("Frame-only verification needs an explicit namd_input")
@@ -568,6 +618,7 @@ def check_frame_only_method_inputs(
     *,
     selected_count: int,
     sampling: ResolvedPhysicalTimeSamplingPlan | None = None,
+    check_atoms: Callable[[MethodStatus, set[int]], None] | None = None,
 ) -> None:
     """Check topology-dependent prerequisites with no coordinate calculations."""
     from mania.preprocessing.run_execution import (
@@ -592,6 +643,11 @@ def check_frame_only_method_inputs(
         try:
             atoms = universe.select_atoms(expression)
         except (no_data, AttributeError):
+            if check_atoms is not None:
+                raise ValueError(
+                    "Prepared segment proof requires a static atom selection: "
+                    f"{expression!r}"
+                ) from None
             # Coordinate-dependent selections must be confirmed at runtime.
             if not hasattr(universe, "trajectory"):
                 return None
@@ -635,6 +691,7 @@ def check_frame_only_method_inputs(
             continue
         option: Any = status.effective_parameters
         method = status.method_id
+        atoms: set[int] = set()
         try:
             if method in {"rmsf", "sasa"}:
                 atomic_sample_ordinals(
@@ -654,15 +711,27 @@ def check_frame_only_method_inputs(
                 )
                 if issue is not None:
                     raise ValueError(issue.message)
-                discrepancy = _reviewed_hydrogen_discrepancy(
-                    tuple(
-                        entry
-                        for entry in build_atom_cache(residues, options=contact_options)
-                        if entry.contact_eligible
-                    )
-                )
+                cache = build_atom_cache(residues, options=contact_options)
+                eligible = tuple(entry for entry in cache if entry.contact_eligible)
+                discrepancy = _reviewed_hydrogen_discrepancy(eligible)
                 if discrepancy is not None:
                     raise ValueError(discrepancy.message)
+                if check_atoms is not None:
+                    # Typed measurements and backbone observations can consult
+                    # atoms excluded by the generic distance filter.
+                    atoms.update(
+                        int(cast(Any, atom).index)
+                        for entry in eligible
+                        for atom in entry.all_atoms
+                    )
+                    if contact_options.contact_selection == "protein":
+                        # The backbone path can consult all selected Cα atoms.
+                        atoms.update(
+                            int(cast(Any, atom).index)
+                            for entry in cache
+                            for atom in entry.all_atoms
+                            if getattr(atom, "name", "") == "CA"
+                        )
             elif method == "rg":
                 group = select(option.selection)
                 if group is not None and (
@@ -672,9 +741,14 @@ def check_frame_only_method_inputs(
                     raise ValueError(
                         "Rg selection requires finite positive topology masses"
                     )
+                if check_atoms is not None:
+                    atoms.update(map(int, group.indices))
             elif method == "rmsd":
                 fit = select(option.fit_selection, 3)
                 evaluation = select(option.evaluation_selection)
+                if check_atoms is not None:
+                    atoms.update(map(int, fit.indices))
+                    atoms.update(map(int, evaluation.indices))
                 check_external(
                     option,
                     atom_keys(fit, system.engine) if fit is not None else None,
@@ -691,6 +765,8 @@ def check_frame_only_method_inputs(
                 ):
                     if group is not None:
                         check_default_rmsf_ca(universe, system, expression, group[1])
+                        if check_atoms is not None:
+                            atoms.update(map(int, group[0].indices))
                 check_external(
                     option,
                     fit_group[1] if fit_group is not None else None,
@@ -723,8 +799,41 @@ def check_frame_only_method_inputs(
                                 if option.include_hydrogens or a.element != "H"
                             )
                         )
+                        if check_atoms is not None:
+                            atoms.update(
+                                int(index)
+                                for index, key in zip(
+                                    group[0].indices, group[1], strict=True
+                                )
+                                if option.include_hydrogens or key.element != "H"
+                            )
+            elif check_atoms is not None and method in {
+                "lipid_contacts",
+                "glycan_contacts",
+            }:
+                from mania.preprocessing.molecular_partner_metadata_io import (
+                    read_molecular_partner_metadata,
+                )
+                from mania.preprocessing.specialized_contact_execution import (
+                    _partner_atoms,
+                    _partner_catalog,
+                )
+
+                assert system.partners_path is not None
+                metadata = read_molecular_partner_metadata(system.partners_path)
+                topology, protein, catalog = _partner_catalog(universe, metadata)
+                if catalog.partner_count:
+                    atoms = _partner_atoms(topology, protein, catalog)
+            if check_atoms is not None and atoms:
+                check_atoms(status, atoms)
         except (ValueError, selection_error) as exc:
-            label = "Frame-only" if system.frame_only else "Verified-segment"
+            label = (
+                "Frame-only"
+                if system.frame_only
+                else "Verified-segment"
+                if system.derived_input
+                else "Native"
+            )
             raise RunPreflightError(f"{label} {method}: {exc}") from exc
 
 
@@ -732,10 +841,18 @@ def recheck_frame_only_input(
     system: System,
     *,
     excluded_paths: tuple[Path, ...] = (),
+    measured_methods: tuple[MethodStatus, ...] = (),
 ) -> FrameOnlyBindings:
     """Recheck sources for readback, including the complete verified segment proof."""
     if system.verified_segments:
-        with open_frame_only_input(system, excluded_paths=excluded_paths) as (_, bound):
+        with open_frame_only_input(system, excluded_paths=excluded_paths) as (
+            universe,
+            bound,
+        ):
+            if system.preparation is not None and measured_methods:
+                from mania.preprocessing.namd_prepared import check_method_geometry
+
+                check_method_geometry(universe, system, bound, measured_methods)
             return bound
     _, bindings = _configured_frame_only_input(
         system,
@@ -763,7 +880,7 @@ def _load_frame_only_input(
         raw = _bound_dcd_file(universe, system, md.lib.formats.libdcd.DCDFile)
         cleanup.callback(raw.close)
         _unchanged_inputs(opened_states)
-        if bindings is None:
+        if bindings is None or system.preparation:
             bindings = _frame_only_bindings(
                 system,
                 universe,
@@ -1115,16 +1232,123 @@ class ConfiguredInputInspection(AuthorityModel):
         return self
 
 
+class NativeInputInspection(AuthorityModel):
+    schema_version: Literal["mania.input_inspection.v3"] = "mania.input_inspection.v3"
+    verification: Literal["bounded"] = "bounded"
+    outcome: Literal["admitted", "blocked", "cancelled"]
+    plan: RunPlan | None
+    diagnostic: str | None
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.outcome == "admitted":
+            if (
+                self.plan is None
+                or self.plan.native_preparation is None
+                or self.diagnostic is not None
+            ):
+                raise ValueError("Admitted native inspection requires its v4 plan")
+        elif self.plan is not None or not self.diagnostic:
+            raise ValueError("Blocked native inspection requires a diagnostic")
+        return self
+
+
+class ConditionalInspection(AuthorityModel):
+    schema_version: Literal["mania.input_inspection.v4"] = "mania.input_inspection.v4"
+    verification: Literal["bounded", "full"]
+    outcome: Literal["admitted", "blocked", "cancelled"]
+    plan: RunPlan | None
+    diagnostic: str | None
+    eligibility: tuple[dict[str, str], ...] = ()
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if self.outcome == "admitted":
+            if (
+                self.plan is None
+                or self.plan.conditional is None
+                or self.diagnostic is not None
+            ):
+                raise ValueError("Missing conditional scope")
+            from mania.preprocessing.namd_reconstruction import READY_REASON
+
+            checks = self.plan.conditional["eligibility"]
+            if self.verification == "full":
+                checks = [
+                    {
+                        **row,
+                        "state": "eligible",
+                        "reason": READY_REASON,
+                    }
+                    for row in checks
+                ]
+            if list(self.eligibility) != checks:
+                raise ValueError("Conditional inspection does not match planning scope")
+        elif self.plan is not None or not self.diagnostic or self.eligibility:
+            raise ValueError("Invalid blocked inspection")
+        return self
+
+
 def inspect_configured_inputs(
     config: RunConfig | Path, *, verify_derived: bool = False
-) -> ConfiguredInputInspection:
+) -> ConfiguredInputInspection | NativeInputInspection | ConditionalInspection:
     """Apply the controller's planner, optionally checking every derived XYZ slot."""
+    from mania.run_config import CONDITIONAL_CONFIGS
     from mania.run_config_io import load_run_config
     from mania.run_plan import build_run_plan
 
     verification: Literal["bounded", "full"] = "full" if verify_derived else "bounded"
     try:
         bound = load_run_config(config) if isinstance(config, Path) else config
+        if bound.schema_version in CONDITIONAL_CONFIGS:
+            from mania.preprocessing.namd_reconstruction import verify
+
+            try:
+                plan = build_run_plan(bound)
+                assert plan.conditional
+                rows = plan.conditional["eligibility"]
+                if verify_derived:
+                    verified = verify(plan.effective_parameters, plan.methods)
+                    verified.universe.trajectory.close()
+                    rows = [d.model_dump() for d in verified.eligibility]
+                return ConditionalInspection(
+                    verification=verification,
+                    outcome="admitted",
+                    plan=plan,
+                    diagnostic=None,
+                    eligibility=tuple(rows),
+                )
+            except KeyboardInterrupt:
+                return ConditionalInspection(
+                    verification=verification,
+                    outcome="cancelled",
+                    plan=None,
+                    diagnostic="Inspection cancelled",
+                )
+            except (ValueError, OSError) as exc:
+                return ConditionalInspection(
+                    verification=verification,
+                    outcome="blocked",
+                    plan=None,
+                    diagnostic=str(exc),
+                )
+        if bound.schema_version == "mania.run_config.v3":
+            try:
+                if verify_derived:
+                    raise ValueError(
+                        "Use prepare-native revalidate for a native full verification"
+                    )
+                return NativeInputInspection(
+                    outcome="admitted", plan=build_run_plan(bound), diagnostic=None
+                )
+            except KeyboardInterrupt:
+                return NativeInputInspection(
+                    outcome="cancelled", plan=None, diagnostic="Inspection cancelled"
+                )
+            except (ValueError, OSError) as exc:
+                return NativeInputInspection(
+                    outcome="blocked", plan=None, diagnostic=str(exc)
+                )
         if not any(system.derived_input for system in bound.systems):
             raise ValueError(
                 "Configured NAMD inspection requires an explicit derived input"
@@ -1141,7 +1365,13 @@ def inspect_configured_inputs(
                     excluded_paths=tuple(
                         p for p in plan._frame_only_source_paths if p.is_file()
                     ),
-                ) as (_, bindings):
+                ) as (universe, bindings):
+                    if system.preparation is not None:
+                        from mania.preprocessing.namd_prepared import (
+                            check_method_geometry,
+                        )
+
+                        check_method_geometry(universe, system, bindings, plan.methods)
                     raw = bindings.raw_dcd
             if raw is None:
                 issues: list[InspectionIssue] = []
@@ -1176,9 +1406,34 @@ def inspect_configured_inputs(
         )
 
 
-def read_input_inspection(path: Path) -> InputInspection | ConfiguredInputInspection:
+def read_input_inspection(
+    path: Path,
+) -> (
+    InputInspection
+    | ConfiguredInputInspection
+    | NativeInputInspection
+    | ConditionalInspection
+):
     """Read a saved strict JSON diagnostic. This does not reverify source inputs."""
     payload = read_strict_json(_safe_file(path, text_role=True))
+    if (
+        isinstance(payload, dict)
+        and payload.get("schema_version") == "mania.input_inspection.v4"
+    ):
+        return ConditionalInspection.model_validate_json(
+            json.dumps(payload, allow_nan=False)
+        )
+    if (
+        isinstance(payload, dict)
+        and payload.get("schema_version") == "mania.input_inspection.v3"
+    ):
+        if "verification" not in payload:
+            raise ValueError(
+                "Native inspection requires an explicit verification scope"
+            )
+        return NativeInputInspection.model_validate_json(
+            json.dumps(payload, allow_nan=False)
+        )
     model = (
         ConfiguredInputInspection
         if isinstance(payload, dict)

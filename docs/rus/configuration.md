@@ -1,6 +1,10 @@
 # Справочник конфигурации
 
-Для нативных входов используется **`mania.run_config.v1`**. Для обеих политик времени производного входа NAMD обязательны режим Exploratory и **`mania.run_config.v2`**. YAML задаёт запрос; научные файлы
+[Условный расчёт и подготовленные сегменты](reconstruction.md) описывает отдельные конфигурации Exploratory v6 и v5. В условных расчётах нет набора методов по умолчанию.
+
+Для прежних нативных входов используется **`mania.run_config.v1`**. Для подготовленной полной системы NAMD 3.0.3 используется **`mania.run_config.v3`** с признаком `namd_authority.kind: native_3_0_3`, тремя путями к свидетельствам, хешем привязок и явными локальными каталогами источников. [Создание нативного запроса](namd-inspection.md#native-preparation)
+
+Для двух исходных политик времени производного входа NAMD обязательны режим Exploratory и **`mania.run_config.v2`**. YAML задаёт запрос; научные файлы
 предоставляют требуемые конкретным методом подтверждённые источники.
 Начинайте со [скопированного исполняемого примера](quickstart.md#copy), а не
 с выдуманного поля или исторического API конфигурации. Значения ниже относятся
@@ -11,7 +15,7 @@
 
 | Поле | Обязательность / default | Значение |
 | --- | --- | --- |
-| `schema_version` | `mania.run_config.v1` или `mania.run_config.v2` | Версионированная закрытая схема |
+| `schema_version` | `mania.run_config.v1`, `mania.run_config.v2`, `mania.run_config.v3`, `mania.run_config.v5` или `mania.run_config.v6` | Версионированная закрытая схема |
 | `project` | Обязательная непустая строка | Научная идентичность проекта |
 | `mode` | `basic` | `basic`, `custom`, `full`, `exploratory` |
 | `systems` | Обязательный непустой упорядоченный список | Входные записи и научные идентичности |
@@ -33,7 +37,7 @@
 парную популяцию. Метки не выводятся из имён папок.
 
 Дополнительные поля: `frames`, `physical_time`, `reference`, `mapping_path`,
-`annotations_path`, `partners_path`, `namd_authority`, `namd_input` (v2), `input_binding_path`,
+`annotations_path`, `partners_path`, `namd_authority`, `namd_input` (v2, v5), `reconstruction` (v6), `preparation` (v5), `input_binding_path`,
 `fasta_path`, `method_overrides`. Их отсутствие допустимо, только когда выбранный
 расчёт в них не нуждается. Одна последовательность не даёт MD-наблюдений.
 

@@ -12,20 +12,34 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from mania.canonical_reference import InputIdentity
 from mania.method_status import MethodStatus, RgEffectiveParameters
-from mania.output_paths import require_input_file, safe_absolute, validate_output_root
+from mania.output_paths import (
+    PriorResult,
+    ResultCleanupWarning,
+    ResultInstallationError,
+    ResultTransaction,
+    require_input_file,
+    safe_absolute,
+    validate_output_root,
+)
 from mania.preprocessing import run_execution as adapters
 from mania.preprocessing.trajectory_protein_contact_export import (
     PROTEIN_CONTACT_PERFRAME_COLUMNS,
     _artifact_rows,
     _write_csv,
 )
-from mania.run_config import RunConfig, RunConfigError, RunPreflightError
+from mania.run_config import (
+    CONDITIONAL_CONFIGS,
+    RunConfig,
+    RunConfigError,
+    RunPreflightError,
+)
 from mania.run_plan import RunPlan
 from mania.run_plan import build_run_plan as build_run_plan
 from mania.run_summary import (
@@ -58,8 +72,10 @@ _PUBLICATION_ERRORS = (OSError, RunPreflightError, KeyboardInterrupt)
 class RunResult:
     plan: RunPlan
     summary: RunSummary | ExploratoryRunSummary
-    output_root: Path
+    output_root: Path | None
     inputs: tuple[adapters.InputExecution, ...]
+    previous: PriorResult | None = None
+    cleanup_warning: ResultCleanupWarning | None = None
 
 
 class RunExecutionError(RuntimeError):
@@ -69,11 +85,25 @@ class RunExecutionError(RuntimeError):
 
 
 class RunMetadataPublicationError(RuntimeError):
-    """Result metadata could not be published, leaving an incomplete container."""
+    """A run generation could not be confirmed as published."""
 
-    def __init__(self, path: str, detail: str, *, exit_code: int) -> None:
+    def __init__(
+        self,
+        path: str,
+        detail: str,
+        *,
+        exit_code: int,
+        attempt_id: str | None = None,
+        previous: PriorResult | None = None,
+        recovery: PriorResult | None = None,
+        unverified_paths: tuple[Path, ...] = (),
+    ) -> None:
         super().__init__(f"Could not publish result metadata {path!r}: {detail}")
         self.exit_code = exit_code
+        self.attempt_id = attempt_id
+        self.previous = previous
+        self.recovery = recovery
+        self.unverified_paths = unverified_paths
 
 
 class _OwnedWriter:
@@ -150,29 +180,6 @@ class _OwnedWriter:
         self.written.add(path)
         self.states[path] = (path.stat(), hashlib.sha256(path.read_bytes()).hexdigest())
         return path
-
-    def remove_obsolete(self, paths: set[Path] | None = None) -> None:
-        obsolete = self.previous - self.written
-        if paths is not None:
-            obsolete.intersection_update(paths)
-        for path in obsolete:
-            safe_absolute(path)
-            before, digest = self.states[path]
-            current = path.stat()
-            if (
-                current.st_dev,
-                current.st_ino,
-                current.st_size,
-                current.st_mtime_ns,
-            ) != (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime_ns,
-            ) or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise RunPreflightError("Owner changed an obsolete owned output")
-            path.unlink()
-            self.previous.remove(path)
 
 
 def _completion_last(
@@ -292,7 +299,15 @@ def _provenance(
         from mania.run_provenance import ExploratoryRunProvenance
 
         model = ExploratoryRunProvenance
-        if config.schema_version == "mania.run_config.v2":
+        if config.schema_version == "mania.run_config.v3":
+            from mania.run_config import NativeAuthority
+            from mania.run_provenance import NativeInputRunProvenance
+
+            native = config.systems[0].namd_authority
+            assert isinstance(native, NativeAuthority)
+            model = NativeInputRunProvenance
+            extra["native_bindings_sha256"] = native.bindings_sha256
+        if config.schema_version in {"mania.run_config.v2", "mania.run_config.v5"}:
             from mania.run_provenance import (
                 FrameOnlyRunProvenance,
                 TimeAwareRunProvenance,
@@ -306,6 +321,14 @@ def _provenance(
             extra["frame_evidence"] = tuple(
                 a for a in artifacts if a.role == "frame_evidence"
             )
+        if config.systems[0].reconstruction:
+            from mania.run_provenance import ConditionalRunProvenance
+
+            model = ConditionalRunProvenance
+        if config.systems[0].preparation:
+            from mania.run_provenance import PreparedRunProvenance
+
+            model = PreparedRunProvenance
         extra["scientific_qualification"] = qualification
         issues += tuple(
             RunProvenanceIssue(
@@ -352,12 +375,20 @@ def run(
     if type(config) is not RunConfig:
         raise RunConfigError("A validated RunConfig is required")
     with consumption(config.mode, independent=True):
-        return _run(config, progress=progress)
+        from contextlib import ExitStack
+
+        with ExitStack() as cleanup:
+            return _run(config, progress=progress, cleanup=cleanup)
 
 
 def _with_sasa_frame_stride(config: RunConfig) -> RunConfig:
     """Record an explicit method's default without turning presets into requests."""
     from mania.run_config import SASA, merge_methods
+
+    if config.schema_version in CONDITIONAL_CONFIGS:
+        # The review binds supplied options as well as effective defaults.
+        # The plan and measurement already record the resolved stride.
+        return config
 
     updates: dict[str, Any] = {}
     if config.methods.sasa is not None:
@@ -396,12 +427,18 @@ def _with_sasa_frame_stride(config: RunConfig) -> RunConfig:
 
 
 def _run(
-    config: RunConfig, *, progress: Callable[[Any], None] | None = None
+    config: RunConfig, *, cleanup: Any, progress: Callable[[Any], None] | None = None
 ) -> RunResult:
     """Execute the validated request; failed/cancelled results remain structured."""
     plan = build_run_plan(_with_sasa_frame_stride(config))
     adapters.validate_execution_dependencies(plan)
     config = plan.effective_parameters
+    native_guard = None
+    if plan.native_preparation is not None:
+        from mania.preprocessing.namd_native_control import NativeSourceGuard
+
+        native_guard = NativeSourceGuard.capture(config.systems[0])
+    started_monotonic = monotonic()
     started = datetime.now(UTC)
     run_id = uuid.uuid4().hex
     adapters.verify_input_checksum_manifest(config, execution=True)
@@ -413,7 +450,14 @@ def _run(
     statuses = list(plan.methods)
     inputs: list[adapters.InputExecution] = []
     artifacts: list[ArtifactReference] = []
-    writer = _OwnedWriter(config, getattr(plan, "_frame_only_source_paths", ()))
+    projection = None
+    if plan.conditional:
+        from mania.preprocessing.namd_reconstruction import verify
+
+        projection = verify(config, plan.methods)
+        cleanup.callback(projection.universe.trajectory.close)
+    transaction = ResultTransaction(config, plan._frame_only_source_paths, cleanup)
+    writer = _OwnedWriter(transaction.staged_config, plan._frame_only_source_paths)
     exit_code = 0
     error: BaseException | None = None
     failed_destinations: dict[
@@ -422,7 +466,19 @@ def _run(
 
     def notify(value: Any) -> None:
         if progress is not None:
+            if plan.conditional and isinstance(value, dict):
+                value = {**value, "conditional": plan.conditional}
             progress(value)
+
+    def check_bound_sources() -> None:
+        if native_guard is not None:
+            native_guard.assert_unchanged()
+        if projection is not None:
+            projection.check()
+        else:
+            for execution in inputs:
+                if ledger := execution.values.get("frame_evidence"):
+                    ledger.bindings.assert_unchanged()
 
     with tempfile.TemporaryDirectory(prefix="mania-run-") as temporary:
         staging = Path(temporary)
@@ -481,7 +537,11 @@ def _run(
                 else:
                     code = 3 if isinstance(exc, RunPreflightError) else 4
                 raise RunMetadataPublicationError(
-                    relative, message, exit_code=code
+                    relative,
+                    message,
+                    exit_code=code,
+                    attempt_id=run_id,
+                    previous=transaction.previous,
                 ) from (error if error is not None else exc)
 
         def publish(
@@ -550,22 +610,8 @@ def _run(
                 )
             )
 
-        from mania.preprocessing.perframe_observations import (
-            PERFRAME_COMPLETION_FILENAME,
-        )
-
         publish("effective_config", config_path, config.schema_version)
         publish("run_plan", staging / "run_plan.json", plan.schema_version)
-        # Retire the prior archive marker after metadata succeeds and before any
-        # covered payload can be replaced.
-        writer.remove_obsolete(
-            {
-                path
-                for path in writer.previous
-                if path.name == PERFRAME_COMPLETION_FILENAME
-                and path.parent.name == "observations"
-            }
-        )
         opened_runtimes: list[Any] = []
         verified_sources: dict[tuple[Path, ...], FrameOnlyBindings] = {}
         try:
@@ -599,6 +645,15 @@ def _run(
                     writer.root / position.directory / "preprocessing"
                 )
                 inputs.append(execution)
+                if projection is not None:
+                    from mania.preprocessing.local_observations import LocalLedger
+
+                    execution.values["frame_evidence"] = LocalLedger(config, projection)
+                    execution.source_frame_count = projection.file["shape"][0]
+                    execution.values["verified_sources"] = {
+                        Path(s["path"]): s["sha256"]
+                        for s in projection.evidence["sources"].values()
+                    }
                 base = staging / position.directory
                 preprocessing, analysis = base / "preprocessing", base / "analysis"
                 preprocessing.mkdir(parents=True)
@@ -624,6 +679,10 @@ def _run(
                         {"stage": "load", "identity": position.input_identity.to_dict()}
                     )
                     loader = adapters.load_runtime
+                    if projection is not None:
+                        loader = partial(loader, projection=projection)
+                    if native_guard is not None:
+                        loader = partial(loader, native_guard=native_guard)
                     proof_key: tuple[Path, ...] | None = None
                     if system.namd_input is not None:
                         proof_key = (
@@ -707,8 +766,21 @@ def _run(
                             execution.source_frame_count = (
                                 bindings.order.derived_frame_count
                             )
+                            if system.preparation is not None:
+                                from mania.preprocessing.namd_prepared import (
+                                    check_method_geometry,
+                                )
+
+                                check_method_geometry(
+                                    loaded.runtime.runtime_object,
+                                    system,
+                                    bindings,
+                                    tuple(execution.statuses),
+                                )
                     adapters.prepare_sampling(execution, loaded)
                     notify({"event": "load_done", "identity": position.input_identity})
+                    if native_guard is not None:
+                        native_guard.assert_unchanged()
                 order = (
                     "contacts",
                     "static_rin",
@@ -838,7 +910,7 @@ def _run(
                             options,
                             preprocessing,
                             config.output.retain_perframe or system.derived_input,
-                            progress,
+                            notify if projection is not None else progress,
                         )
                     elif method == "typed_interactions":
                         # The contact backend always retains all coexisting types;
@@ -915,8 +987,7 @@ def _run(
                     if method in ("rmsf", "sasa") and status.request_origin == "preset":
                         message = (
                             "Full adds this applicable Core method "
-                            "after historical 0.2.0. "
-                            + message
+                            "after historical 0.2.0. " + message
                         )
                     final_status = statuses[index].model_copy(
                         update={
@@ -966,9 +1037,7 @@ def _run(
                 )
                 notify({"event": "method_done", "method": statuses[index]})
             notify({"event": "publication_started"})
-            for execution in inputs:
-                if ledger := execution.values.get("frame_evidence"):
-                    ledger.bindings.assert_unchanged()
+            check_bound_sources()
         except KeyboardInterrupt as exc:
             error, exit_code = exc, 130
         except RunPreflightError as exc:
@@ -989,7 +1058,7 @@ def _run(
             except (OSError, ValueError) as exc:
                 # Preserve the last verified input inventory and record the failure.
                 if error is None:
-                    if config.schema_version != "mania.run_config.v2":
+                    if config.schema_version == "mania.run_config.v1":
                         raise
                     error = RuntimeError(f"Final source verification failed: {exc}")
                     exit_code = 4
@@ -1008,7 +1077,12 @@ def _run(
                 identity = execution.system.identity(config.project)
                 failures = failed_destinations.get(identity, {})
                 withheld: set[str] = set()
-                if execution.system.derived_input:
+                strict_contacts = (
+                    execution.system.derived_input
+                    or native_guard is not None
+                    or projection is not None
+                )
+                if strict_contacts:
                     failed_roles = {role for role, _ in failures.values()}
                     for role, dependent_roles in (
                         (
@@ -1025,6 +1099,9 @@ def _run(
                         if role in failed_roles:
                             withheld = dependent_roles
                             break
+                if execution.values.get("contact_population_incomplete"):
+                    staged_contact_failures[identity] = "contact_population_incomplete"
+                    withheld.update(aggregates)
                 for role, path, schema in _completion_last(execution.artifacts):
                     relative = path.relative_to(staging).as_posix()
                     if (
@@ -1041,10 +1118,15 @@ def _run(
                         # as well. Keep the original exception as the cause.
                         if relative not in failed_destinations.get(identity, {}):
                             raise
+                        if strict_contacts and role in (
+                            "protein_contacts_perframe",
+                            "contact_edges",
+                        ):
+                            withheld.update(aggregates)
             for index, status in enumerate(statuses):
                 if status.status in ("planned", "running"):
                     reason = "cancelled" if exit_code == 130 else "execution_failed"
-                    message = str(error) or state
+                    message = str(error).strip() or state
                     if status.status == "running":
                         failures = failed_destinations.get(status.identity, {})
                         if failures:
@@ -1064,9 +1146,13 @@ def _run(
                             "message": message,
                         }
                     )
-            if config.schema_version == "mania.run_config.v2" and not any(
-                s.status == state for s in statuses
-            ):
+            if config.schema_version in {
+                "mania.run_config.v2",
+                "mania.run_config.v3",
+                "mania.run_config.v4",
+                "mania.run_config.v5",
+                "mania.run_config.v6",
+            } and not any(s.status == state for s in statuses):
                 # A source change or interruption can also occur during finalization.
                 last = next(
                     (
@@ -1085,6 +1171,16 @@ def _run(
                         }
                     )
         ended = datetime.now(UTC)
+        if ended < started:
+            elapsed = monotonic() - started_monotonic
+            raise RunMetadataPublicationError(
+                "provenance/run_provenance.json",
+                f"UTC ordering failed (started_at_utc={started.isoformat()}, "
+                f"ended_at_utc={ended.isoformat()}, elapsed_monotonic_s={elapsed:.9f})",
+                exit_code=130 if exit_code == 130 else 4,
+                attempt_id=run_id,
+                previous=transaction.previous,
+            )
         if (
             error is None
             and initial_inputs is not None
@@ -1133,6 +1229,17 @@ def _run(
             identity = execution.system.identity(config.project)
             execution.statuses = [s for s in states if s.identity == identity]
             if ledger := execution.values.get("frame_evidence"):
+                if projection is not None:
+                    record = ledger.local_record(execution.statuses)
+                    evidence_path = (
+                        staging
+                        / plan.path_identity_map[0].directory
+                        / "preprocessing/local_observations.json"
+                    )
+                    _json(evidence_path, record.model_dump(mode="json"))
+                    publish("local_observations", evidence_path, record.schema_version)
+                    execution.observed_frames = list(record.observed_samples)
+                    continue
                 record = ledger.record(execution.statuses)
                 directory = next(
                     p.directory
@@ -1179,7 +1286,13 @@ def _run(
         conditions = tuple(
             dict.fromkeys(e.values["execution_condition"] for e in inputs)
         )
-        per_input = config.schema_version == "mania.run_config.v2"
+        per_input = config.schema_version in (
+            "mania.run_config.v2",
+            "mania.run_config.v3",
+            "mania.run_config.v4",
+            "mania.run_config.v5",
+            "mania.run_config.v6",
+        )
         from mania.run_provenance import uses_time_aware_provenance
 
         time_aware = uses_time_aware_provenance(config)
@@ -1223,7 +1336,7 @@ def _run(
                     a for a in artifacts if a.role == "frame_evidence"
                 )
             }
-            if config.schema_version == "mania.run_config.v2"
+            if config.schema_version in {"mania.run_config.v2", "mania.run_config.v5"}
             else {}
         )
         runtime = build_runtime_metadata(
@@ -1258,12 +1371,12 @@ def _run(
         summary_model: Any = (
             ExploratoryRunSummary if config.mode == "exploratory" else RunSummary
         )
-        summary_extra = (
+        summary_extra: dict[str, Any] = (
             {"scientific_qualification": qualification}
             if config.mode == "exploratory"
             else {}
         )
-        if config.schema_version == "mania.run_config.v2":
+        if config.schema_version in {"mania.run_config.v2", "mania.run_config.v5"}:
             from mania.run_summary import FrameOnlyRunSummary, VerifiedRunSummary
 
             summary_model = (
@@ -1271,6 +1384,19 @@ def _run(
                 if config.has_verified_segments
                 else FrameOnlyRunSummary
             )
+        if plan.conditional:
+            from mania.run_summary import ConditionalRunSummary
+
+            summary_model = ConditionalRunSummary
+            from mania.preprocessing.namd_reconstruction import completed_scope
+
+            summary_extra["conditional"] = completed_scope(
+                plan.conditional, tuple(artifacts)
+            )
+        if config.systems[0].preparation:
+            from mania.run_summary import PreparedRunSummary
+
+            summary_model = PreparedRunSummary
         summary = summary_model(
             **frame_fields,
             **summary_extra,
@@ -1330,8 +1456,77 @@ def _run(
             None,
         )
         publish_owned(staging / "summary.json", "summary.json", "run_summary", None)
-        writer.remove_obsolete()
-        result = RunResult(plan, summary, writer.root, tuple(inputs))
+
+    root: Path | None = None
+    previous = None
+    warning = None
+    publication = None
+    if transaction.previous is not None and exit_code not in (0, 5):
+        previous = transaction.previous
+    else:
+
+        def check_generation_sources() -> None:
+            try:
+                check_bound_sources()
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                raise RunMetadataPublicationError(
+                    "summary.json",
+                    str(exc) or "Publication interrupted",
+                    exit_code=130 if isinstance(exc, KeyboardInterrupt) else 4,
+                    attempt_id=run_id,
+                    previous=transaction.previous,
+                ) from exc
+
+        try:
+            publication = transaction.publish(
+                run_id,
+                before_commit=check_generation_sources if error is None else None,
+            )
+            root, warning = publication.root, publication.cleanup_warning
+        except ResultInstallationError as exc:
+            raise RunMetadataPublicationError(
+                "summary.json",
+                str(exc),
+                exit_code=130 if exc.interrupted else 4,
+                attempt_id=run_id,
+                previous=exc.previous,
+                recovery=exc.recovery,
+                unverified_paths=exc.unverified_paths,
+            ) from exc.__cause__
+        except RunPreflightError as exc:
+            raise RunMetadataPublicationError(
+                "summary.json", str(exc), exit_code=3, attempt_id=run_id
+            ) from exc
+        except (OSError, KeyboardInterrupt) as exc:
+            raise RunMetadataPublicationError(
+                "summary.json",
+                str(exc) or "Publication interrupted",
+                exit_code=130 if isinstance(exc, KeyboardInterrupt) else 4,
+                attempt_id=run_id,
+            ) from exc
+        for execution in inputs:
+            path = execution.values["published_preprocessing"]
+            execution.values["published_preprocessing"] = root / path.relative_to(
+                writer.root
+            )
+    result = RunResult(plan, summary, root, tuple(inputs), previous, warning)
+    if publication is not None and publication.exception is not None:
+        installation_error = publication.exception
+        interrupted = isinstance(installation_error, KeyboardInterrupt)
+        message = (
+            "Interrupted after result installation"
+            if interrupted
+            else (
+                f"Installation error after result was published: {installation_error}"
+            )
+        )
+        if publication.unverified_prior is not None:
+            message += f". Prior state is unverified at {publication.unverified_prior}"
+        raise RunExecutionError(
+            message, result, 130 if interrupted else 4
+        ) from installation_error
+    if warning is not None and warning.interrupted:
+        raise RunExecutionError("Interrupted during prior-result cleanup", result, 130)
     try:
         notify({"event": "provenance_done"})
         notify({"event": "finalized", "status": result.summary.status})

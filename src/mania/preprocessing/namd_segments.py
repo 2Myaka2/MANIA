@@ -1183,6 +1183,15 @@ def _dcd_header(
         )
 
 
+def native_header_delta(timestep_fs: str) -> float:
+    """NAMD stores the timestep in AKMA units rounded once to IEEE binary32."""
+    return float(
+        struct.unpack(
+            "=f", struct.pack("=f", float(Decimal(timestep_fs)) / _NAMD_TIMEFACTOR)
+        )[0]
+    )
+
+
 def _check_parent_dcd(
     path: Path,
     config: _Config,
@@ -1195,9 +1204,7 @@ def _check_parent_dcd(
         path, atom_count, original_name=config.dcd, relocated=relocated
     )
     try:
-        nominal = struct.unpack(
-            "=f", struct.pack("=f", float(Decimal(config.timestep)) / _NAMD_TIMEFACTOR)
-        )[0]
+        nominal = native_header_delta(config.timestep)
     except (ValueError, OverflowError) as exc:
         raise ValueError(
             f"{path}: NAMD timestep cannot be represented in the native DCD header"

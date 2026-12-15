@@ -9,6 +9,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TextIO
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from mania.output_paths import PriorResult, ResultCleanupWarning
     from mania.preprocessing.namd_runtime import InputInspection
     from mania.run_config import Frames, System
     from mania.run_plan import RunPlan
@@ -150,6 +153,15 @@ def format_plan(plan: RunPlan) -> str:
         )
     }
     lines = [f"MANIA dry-run: {text(plan.project)} | mode: {plan.mode}"]
+    if plan.conditional:
+        lines.append(
+            "Conditional raw coordinates, local file indices only. "
+            "Execution requires independent source and geometry replay."
+        )
+    if config.systems[0].preparation:
+        lines.append(
+            "External lattice translations require full segment and XYZ replay."
+        )
     for position, system in zip(plan.path_identity_map, config.systems, strict=True):
         lines.extend(
             [
@@ -261,6 +273,40 @@ def _method_line(method: Any) -> str:
         f"{method.method_id}{origin}: {state}"
         + (f"; {details}" if details else "")
         + reason
+    )
+
+
+def discarded_generation(
+    attempt_id: str,
+    previous: PriorResult | None,
+    recovery: PriorResult | None = None,
+    unverified_paths: tuple[Path, ...] = (),
+) -> str:
+    if unverified_paths:
+        locations = ", ".join(text(path) for path in unverified_paths)
+        lines = [
+            f"Publication state for attempt {text(attempt_id)} could not be verified.",
+            f"Inspect the destination and possible recovery paths: {locations}",
+        ]
+    else:
+        lines = [f"Attempt {text(attempt_id)} was discarded before publication."]
+    if previous is not None:
+        lines.append(
+            f"Previous run {text(previous.run_id)} retained at {text(previous.root)}"
+        )
+    if recovery is not None:
+        lines.append(
+            f"Previous run {text(recovery.run_id)} has recovery files "
+            f"at {text(recovery.root)}"
+        )
+    return "\n".join(lines)
+
+
+def cleanup_warning(warning: ResultCleanupWarning) -> str:
+    return (
+        f"WARNING [PRIOR_RESULT_CLEANUP] Could not finish cleanup for "
+        f"previous run {text(warning.previous.run_id)}: {text(warning.detail)}. "
+        f"Remaining files at {text(warning.previous.root)}"
     )
 
 
@@ -435,9 +481,13 @@ class ProgressRenderer:
             f"MANIA run {self.stage}; elapsed {self.elapsed:.1f}s",
             f"Methods: {methods}",
             f"Frames: {observation}",
-            f"Output: {text(result.output_root)}; "
+            discarded_generation(result.summary.run_id, result.previous)
+            if result.output_root is None
+            else f"Output: {text(result.output_root)}; "
             f"{len(result.summary.artifact_references)} recorded artifacts",
         ]
+        if result.output_root is not None:
+            lines.append(f"Published run {text(result.summary.run_id)}")
         issues = [
             f"{s.method_id}={s.status}"
             for s in result.summary.methods
@@ -445,6 +495,12 @@ class ProgressRenderer:
         ]
         if issues:
             lines.append("Method details: " + "; ".join(issues))
+        if scope := getattr(result.summary, "conditional", None):
+            lines.append(
+                "CONDITIONAL_RECONSTRUCTION "
+                + scope["hypothesis_sha256"]
+                + " | local file frames only | PBC_UNVERIFIED"
+            )
         qualification = getattr(result.summary, "scientific_qualification", None)
         if qualification is not None:
             lines.extend(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
@@ -17,11 +18,13 @@ from mania.preprocessing.specialized_contact_window_tables_io import (
     read_protein_lipid_window_csv,
 )
 from mania.preprocessing.trajectory_rmsd import SourceAtomKey
-from mania.run_config import RunPreflightError, System
+from mania.run_config import CONDITIONAL_CONFIGS, Contacts, RunPreflightError, System
 from mania.run_plan import PathIdentity, RunPlan
 from mania.run_summary import (
+    ConditionalRunSummary,
     ExploratoryRunSummary,
     FrameOnlyRunSummary,
+    PreparedRunSummary,
     RunSummary,
     VerifiedRunSummary,
     overall_status,
@@ -30,6 +33,11 @@ from mania.run_summary import (
 if TYPE_CHECKING:
     from mania.method_status import MethodStatus
     from mania.preprocessing.frame_evidence import FrameEvidence, VerifiedFrameEvidence
+    from mania.preprocessing.namd_native_evidence import NativeTime
+    from mania.preprocessing.physical_time_sampling import (
+        ResolvedPhysicalTimeSamplingPlan,
+    )
+    from mania.preprocessing.trajectory_protein_contact_export import _ResidueIdentity
     from mania.run_config import RunConfig
     from mania.run_provenance import EffectiveFrameSampling, RunProvenance
     from mania.runtime_metadata import RuntimeMetadata
@@ -73,6 +81,8 @@ def read_run_summary(root: str | Path) -> RunSummary | ExploratoryRunSummary:
         "mania.run_summary.v2": ExploratoryRunSummary,
         "mania.run_summary.v3": FrameOnlyRunSummary,
         "mania.run_summary.v4": VerifiedRunSummary,
+        "mania.run_summary.v5": ConditionalRunSummary,
+        "mania.run_summary.v6": PreparedRunSummary,
     }
     schema = payload.get("schema_version")
     if not isinstance(schema, str) or schema not in models:
@@ -81,7 +91,7 @@ def read_run_summary(root: str | Path) -> RunSummary | ExploratoryRunSummary:
     summary = model.model_validate_json(path.read_bytes())
     expected = (
         payload
-        if issubclass(model, FrameOnlyRunSummary)
+        if issubclass(model, (FrameOnlyRunSummary, ConditionalRunSummary))
         else _sasa_status_defaults(payload)
     )
     if summary.model_dump(mode="json") != expected:
@@ -124,7 +134,14 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
         plan = RunPlan.model_validate_json(plan_path.read_bytes())
         expected = (
             payload
-            if plan.schema_version in {"mania.run_plan.v2", "mania.run_plan.v3"}
+            if plan.schema_version
+            in {
+                "mania.run_plan.v2",
+                "mania.run_plan.v3",
+                "mania.run_plan.v4",
+                "mania.run_plan.v5",
+                "mania.run_plan.v6",
+            }
             else _sasa_status_defaults(payload)
         )
         if plan.model_dump(mode="json") != expected:
@@ -156,7 +173,15 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
             raise ArtifactValidationError(
                 "Plan/config/summary identity or extension bindings differ"
             )
-        frame_run = config.schema_version == "mania.run_config.v2"
+        conditional = config.schema_version in CONDITIONAL_CONFIGS
+        prepared = config.schema_version == "mania.run_config.v5"
+        if conditional != isinstance(
+            summary, ConditionalRunSummary
+        ) or prepared != isinstance(summary, PreparedRunSummary):
+            raise ArtifactValidationError(
+                "Incorrect reconstruction or preparation classification"
+            )
+        frame_run = config.schema_version == "mania.run_config.v2" or prepared
         if (
             config.has_verified_segments != isinstance(summary, VerifiedRunSummary)
             or frame_run != isinstance(summary, FrameOnlyRunSummary)
@@ -174,10 +199,10 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
             raise ArtifactValidationError(
                 "Config/summary/runtime metadata schema differs"
             )
+        native_run = config.schema_version == "mania.run_config.v3"
         if (
-            frame_run
-            and inventory.checksum_mode != config.reproducibility.checksum_mode
-        ):
+            frame_run or native_run or conditional
+        ) and inventory.checksum_mode != config.reproducibility.checksum_mode:
             raise ArtifactValidationError("Executed inventory checksum policy differs")
         if provenance.to_dict()["resolved_configuration"] != config.model_dump(
             mode="json", exclude_unset=True
@@ -185,6 +210,18 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
             raise ArtifactValidationError(
                 "Provenance configuration differs from executed plan"
             )
+        native_selection = None
+        if native_run:
+            from mania.preprocessing.namd_native_control import plan_evidence, reopen
+
+            native = config.systems[0]
+            _, _, clock = reopen(native, full=True)
+            native_selection = _NativeSampling.resolve(native, clock)
+            native_evidence, _ = plan_evidence(config, native, plan.methods)
+            if plan.native_preparation != native_evidence:
+                raise ArtifactValidationError(
+                    "Native method readiness differs from reopened sources"
+                )
         from mania.output_paths import identity_paths
 
         expected_mapping = tuple(
@@ -292,7 +329,15 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                 and hashlib.sha256(path.read_bytes()).hexdigest() != reference.sha256
             ):
                 raise ArtifactValidationError("Summary source/artifact SHA256 mismatch")
-        frame_records = {}
+        if native_selection is not None:
+            _validate_prepared_sampling(
+                base, config, plan, summary, provenance, runtime, native_selection
+            )
+        frame_records: dict[Any, Any] = {}
+        if isinstance(summary, ConditionalRunSummary):
+            frame_records = _validate_local(
+                base, config, plan, summary, provenance, runtime
+            )
         if isinstance(summary, FrameOnlyRunSummary):
             frame_records = _validate_frame_records(
                 base, config, plan, summary, provenance, runtime
@@ -361,6 +406,8 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                     if measurement.identity != position.input_identity:
                         raise ArtifactValidationError("RMSD source identity differs")
                     root = _source_root(configured_system, provenance)
+                    if native_selection is not None:
+                        native_selection.check_measurement(measurement, "rmsd")
                     if frame_record is not None:
                         _validate_frame_measurement(measurement, frame_record, "rmsd")
                         _validate_frame_rmsd_sources(measurement, frame_record, root)
@@ -413,6 +460,7 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                         summary,
                         provenance,
                         frame_record=frame_record,
+                        native_selection=native_selection,
                     )
                 elif method.method_id == "physical_windows":
                     from mania.preprocessing.physical_time_execution_io import (
@@ -616,7 +664,7 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                 if frame_run
                 else "mania.run_provenance.v0.2"
             )
-            if uses_time_aware_provenance(config):
+            if frame_run and uses_time_aware_provenance(config):
                 planned_schema = next(
                     (
                         a.schema_version
@@ -632,7 +680,13 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                     for s in config.systems
                 ):
                     expected_schema = "mania.run_provenance.v0.4"
-            if provenance.schema_version != expected_schema:
+            # Prepared native passports were dispatched and checked against the
+            # archived plan and their own sampling contracts above.
+            if conditional:
+                expected_schema = "mania.run_provenance.v0.7"
+            if prepared:
+                expected_schema = "mania.run_provenance.v0.8"
+            if not native_run and provenance.schema_version != expected_schema:
                 raise ArtifactValidationError("Exploratory provenance version differs")
         elif provenance.schema_version != "mania.run_provenance.v0.1":
             raise ArtifactValidationError("Strict mode provenance version differs")
@@ -641,6 +695,66 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
         raise
     except (OSError, ValueError, TypeError) as exc:
         raise ArtifactValidationError(f"Artifact validation failed: {exc}") from exc
+
+
+def _validate_local(
+    base: Path,
+    config: RunConfig,
+    plan: RunPlan,
+    summary: ConditionalRunSummary,
+    provenance: Any,
+    runtime: Any,
+) -> dict[Any, Any]:
+    from mania.preprocessing.local_observations import LocalObservations
+    from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
+    from mania.preprocessing.namd_reconstruction import completed_scope
+    from mania.run_provenance import observed_sampling
+
+    pos = plan.path_identity_map[0]
+    system = config.systems[0]
+    refs = [r for r in summary.artifact_references if r.role == "local_observations"]
+    if (
+        not plan.conditional
+        or summary.conditional
+        != completed_scope(plan.conditional, summary.artifact_references)
+        or any(
+            r.sha256 is None
+            for r in summary.artifact_references
+            if r.role != "artifact_inventory"
+        )
+        or len(refs) != runtime.performance.condition_count
+        or len(refs) != len(provenance.sampling_by_condition)
+    ):
+        raise ArtifactValidationError(
+            "Local qualification, completion or ownership differs"
+        )
+    if not refs:
+        if summary.status not in {"cancelled", "failed"} or any(
+            m.status == "completed" for m in summary.methods
+        ):
+            raise ArtifactValidationError("Missing local observations")
+        _validate_observed_runtime(provenance, runtime, 0)
+        return {}
+    (ref,) = refs
+    if ref.path != pos.directory + "/preprocessing/local_observations.json":
+        raise ArtifactValidationError("Local observation path differs")
+    path = base / ref.path
+    raw = read_strict_json(path)
+    record: Any = LocalObservations.model_validate_json(path.read_bytes())
+    if record.model_dump(mode="json") != raw:
+        raise ArtifactValidationError("Local evidence requires exact fields")
+    record.validate_local(config, summary.methods)
+    (sample,) = provenance.sampling_by_condition
+    if (
+        sample.requested != system.frames
+        or sample.condition != _condition_label(pos)
+        or sample.effective
+        != observed_sampling(record.source_frame_count, record.observed_samples)
+    ):
+        raise ArtifactValidationError("Local samples differ from observed population")
+    _validate_observed_runtime(provenance, runtime, len(record.observed_samples))
+    _validate_frame_tables(path, record, sample.condition, summary.methods)
+    return {pos.input_identity: record}
 
 
 def _condition_label(position: PathIdentity) -> str:
@@ -684,6 +798,223 @@ _FRAME_METHODS = frozenset(
         "region_enrichment",
     }
 )
+
+
+@dataclass(frozen=True)
+class _NativeSampling:
+    clock: NativeTime
+    indexes: tuple[int, ...]
+    physical: ResolvedPhysicalTimeSamplingPlan | None
+
+    @classmethod
+    def resolve(cls, system: System, clock: NativeTime) -> Self:
+        from mania.preprocessing.namd_native_control import native_selection
+
+        indexes, sampling = native_selection(system, clock)
+        return cls(clock, indexes, sampling)
+
+    def check_measurement(self, measurement: Any, method: str) -> None:
+        context = measurement if method == "rmsd" else measurement.context
+        rows = context.rows if method == "rmsd" else context.samples
+        if method == "sasa" and measurement.sampling is not None:
+            # SASA checks the local stride against this global roster.
+            rows = measurement.sampling.global_samples
+        expected: tuple[tuple[float | None, int | None], ...]
+        if self.physical is None:
+            expected = tuple((None, index) for index in self.indexes)
+        else:
+            slots: dict[int, tuple[float | None, int | None]] = {
+                sample.requested_sample_index: (
+                    sample.requested_time_ps,
+                    sample.source_frame_index,
+                )
+                for sample in self.physical.selected_samples
+            }
+            slots.update(
+                {
+                    sample.requested_sample_index: (sample.requested_time_ps, None)
+                    for sample in self.physical.missing_samples
+                }
+            )
+            expected = tuple(
+                slots[i] for i in range(self.physical.requested_sample_count)
+            )
+        if (
+            context.sampling_kind
+            != ("physical" if self.physical is not None else "frame")
+            or getattr(context, "source_frame_count", self.clock.header.frame_count)
+            != self.clock.header.frame_count
+            or len(rows) != len(expected)
+        ):
+            raise ArtifactValidationError(
+                f"Native {method} sampling population differs"
+            )
+        for ordinal, (row, (target_ps, index)) in enumerate(
+            zip(rows, expected, strict=True)
+        ):
+            actual_ps = (
+                None if index is None else float(self.clock.scientific_times_ps[index])
+            )
+            state = (
+                "missing"
+                if index is None
+                else "resolved"
+                if method == "rmsd"
+                else "observed"
+            )
+            if (
+                row.requested_sample_index != ordinal
+                or row.state != state
+                or row.runtime_frame_index != index
+                or row.source_frame_index != index
+                or row.prepared_frame_index is not None
+                or row.actual_time_ps != actual_ps
+                or row.requested_time_ps != target_ps
+                or (
+                    method != "rmsd"
+                    and row.reason
+                    != ("requested_time_not_observed" if index is None else None)
+                )
+            ):
+                raise ArtifactValidationError(
+                    f"Native {method} sample index/time differs"
+                )
+
+
+def _validate_prepared_sampling(
+    base: Path,
+    config: RunConfig,
+    plan: RunPlan,
+    summary: RunSummary | ExploratoryRunSummary,
+    provenance: RunProvenance,
+    runtime: RuntimeMetadata,
+    selection: _NativeSampling,
+) -> None:
+    from mania.run_provenance import (
+        NativeInputRunProvenance,
+        NativeRunProvenance,
+        RequestedFrameSampling,
+    )
+
+    if not isinstance(provenance, NativeRunProvenance):
+        raise ArtifactValidationError("Prepared native result lacks a native passport")
+    # The v3 configuration admits exactly one native input. An interruption can
+    # occur before the controller starts that input or before it observes a frame.
+    (system,) = config.systems
+    (position,) = plan.path_identity_map
+    condition = _condition_label(position)
+    samples = provenance.sampling_by_condition
+    started = runtime.performance.condition_count
+    if (
+        started != len(samples)
+        or started > 1
+        or provenance.conditions != ((condition,) if started else ())
+        or (
+            not started
+            and (
+                summary.status in ("completed", "completed_with_skips")
+                or any(
+                    r.path.startswith(position.directory + "/")
+                    for r in summary.artifact_references
+                )
+            )
+        )
+    ):
+        raise ArtifactValidationError(
+            "Native started input and sampling identities differ"
+        )
+    effective = None
+    if samples:
+        (sample,) = samples
+        if isinstance(provenance, NativeInputRunProvenance):
+            (typed_sample,) = provenance.sampling_by_condition
+            if (
+                typed_sample.input_identity != position.input_identity
+                or typed_sample.requested != (system.physical_time or system.frames)
+            ):
+                raise ArtifactValidationError(
+                    "Native input identity or requested sampling differs"
+                )
+        else:
+            # v0.5 can only represent a range. Never reinterpret its lossy
+            # all-frames request as an exclusive index list or a physical request.
+            frames = system.frames
+            if system.physical_time is not None or frames.indexes is not None:
+                raise ArtifactValidationError(
+                    "Native v0.5 cannot verify an index or physical sampling request"
+                )
+            if sample.requested != RequestedFrameSampling(
+                frames.start, frames.stop, frames.stride, frames.max_frames
+            ):
+                raise ArtifactValidationError("Native v0.5 requested sampling differs")
+        if sample.condition != condition:
+            raise ArtifactValidationError("Native sampling condition differs")
+        effective = sample.effective
+    directory = base / position.directory / "preprocessing"
+    methods = tuple(m for m in summary.methods if m.identity == position.input_identity)
+    # Source-frame observations alone cannot distinguish a failed contact frame
+    # from a successfully measured absence. Keep the two failure records bound.
+    aggregates = {
+        "contact_edges.csv",
+        "protein_contact_edges.csv",
+        "edge_semantics.json",
+    }
+    # A historical destination failure can follow publication of a different
+    # table for a fully measured population. Only that failed destination is absent.
+    withheld = {
+        "contact_population_incomplete": aggregates,
+        "contact_perframe_write_failed": {"protein_contacts_perframe.csv"},
+        "contact_aggregate_write_failed": {"contact_edges.csv"},
+    }
+    unavailable = set()
+    failed = []
+    for method in methods:
+        if method.method_id == "contacts" and method.reason_code in withheld:
+            if method.status not in ("failed", "cancelled"):
+                raise ArtifactValidationError(
+                    "Native contact failure and status differ"
+                )
+            severity = "error" if method.status == "failed" else "warning"
+            failed.append((severity, method.reason_code, method.message))
+            unavailable.update(withheld[method.reason_code])
+    issues = [
+        (i.severity, i.code, i.message)
+        for i in provenance.issues
+        if i.stage == "contacts" and i.code in withheld
+    ]
+    if issues != failed:
+        raise ArtifactValidationError("Native contact failure and provenance differ")
+    if effective is None or effective.sampled_frame_count != len(selection.indexes):
+        unavailable.update(aggregates)
+    if any((directory / name).is_file() for name in unavailable):
+        raise ArtifactValidationError(
+            "Native contact failure or population contradicts published artifacts"
+        )
+    _validate_native_sampling(
+        directory,
+        system,
+        condition,
+        effective,
+        methods,
+        (),
+        prepared=selection,
+    )
+    _validate_observed_runtime(
+        provenance, runtime, 0 if effective is None else effective.sampled_frame_count
+    )
+    path = directory / "temporal_execution.json"
+    if path.is_file():
+        from mania.preprocessing.physical_time_execution_io import (
+            read_preprocessing_temporal_execution,
+        )
+        from mania.preprocessing.run_execution import resolve_temporal_execution
+
+        if read_preprocessing_temporal_execution(path) != resolve_temporal_execution(
+            system, config.project, condition, selection.physical
+        ):
+            raise ArtifactValidationError(
+                "Native physical windows differ from the selected clock"
+            )
 
 
 def _native_source_observations(
@@ -787,8 +1118,10 @@ def _validate_native_sampling(
     effective: EffectiveFrameSampling | None,
     methods: tuple[MethodStatus, ...],
     excluded_paths: tuple[Path, ...],
+    *,
+    prepared: _NativeSampling | None = None,
 ) -> None:
-    """Bind v0.4 effective sampling to the source selector and actual method outputs."""
+    """Bind effective sampling to the source selector and actual method outputs."""
     from mania.preprocessing.trajectory_protein_contact_export import (
         PROTEIN_CONTACT_EDGE_COLUMNS,
         PROTEIN_CONTACT_PERFRAME_COLUMNS,
@@ -810,18 +1143,34 @@ def _validate_native_sampling(
         if edge_table.is_file()
         else ()
     )
+    if prepared is not None:
+        for row in contacts:
+            _check_contact_distances(row, ("distance_A",), optional=True)
+        for row in edges:
+            _check_contact_distances(row, ("mean_dist_A", "std_dist_A"), optional=True)
     if effective is None:
-        if full_population or contacts or edges:
+        if (
+            full_population
+            or contacts
+            or edges
+            or (prepared is not None and (directory / "rg_timeseries.csv").is_file())
+        ):
             raise ArtifactValidationError("Native execution lacks observed sampling")
         return
-    count, exact, observed = _native_source_observations(
-        system,
-        condition,
-        excluded_paths,
-        prefix_count=None if full_population else effective.sampled_frame_count,
-        atomic_times=bool(completed & {"rmsf", "sasa"})
-        and not completed & {"contacts", "rg", "rmsd"},
-    )
+    prefix_count = None if full_population else effective.sampled_frame_count
+    if prepared is None:
+        count, exact, observed = _native_source_observations(
+            system,
+            condition,
+            excluded_paths,
+            prefix_count=prefix_count,
+            atomic_times=bool(completed & {"rmsf", "sasa"})
+            and not completed & {"contacts", "rg", "rmsd"},
+        )
+    else:
+        exact = prepared.clock.scientific_times_ps
+        count = len(exact)
+        observed = tuple((i, float(exact[i])) for i in prepared.indexes[:prefix_count])
     if effective != observed_sampling(count, observed, exact_times_ps=exact):
         raise ArtifactValidationError(
             "Native observed sampling differs from bound source/selection"
@@ -845,8 +1194,42 @@ def _validate_native_sampling(
         raise ArtifactValidationError(
             "Native contact denominator differs from observed population"
         )
+    aggregate = directory / "contact_edges.csv"
+    comparable = False
+    if prepared is not None and contact_table.is_file():
+        contact_method = next(
+            (m for m in methods if m.method_id == "contacts"),
+            None,
+        )
+        comparable = contact_method is not None and contact_method.status == "completed"
+        _validate_native_contact_counts(
+            contacts,
+            condition,
+            frame_count=len(observed) if comparable else None,
+            options=contact_method.effective_parameters if contact_method else None,
+            edges=edges if edge_table.is_file() else None,
+            aggregate=aggregate if aggregate.is_file() else None,
+        )
+    if prepared is not None and aggregate.is_file() and not comparable:
+        from mania.preprocessing.trajectory_contacts_export import (
+            _AGGREGATE_CSV_HEADER,
+            _TYPED_AGGREGATE_CSV_HEADER,
+        )
+
+        for row in _read_frame_csv(
+            aggregate, _AGGREGATE_CSV_HEADER, _TYPED_AGGREGATE_CSV_HEADER
+        ):
+            _check_contact_distances(row, ("minimum_distance", "mean_minimum_distance"))
+            if row["condition_name"] != condition or int(
+                row["total_frame_count"]
+            ) != len(observed):
+                raise ArtifactValidationError(
+                    "Native contact aggregate denominator differs"
+                )
+
+    rg_path = directory / "rg_timeseries.csv"
     if "rg" in completed:
-        rg = _read_frame_csv(directory / "rg_timeseries.csv", _CSV_HEADER)
+        rg = _read_frame_csv(rg_path, _CSV_HEADER)
         if tuple(
             (
                 row["condition_name"],
@@ -858,6 +1241,202 @@ def _validate_native_sampling(
             raise ArtifactValidationError(
                 "Native Rg observations differ from observed source frames"
             )
+    elif prepared is not None and rg_path.is_file():
+        partial = _read_frame_csv(rg_path, _CSV_HEADER)
+        indexes = tuple(int(row["frame_index"]) for row in partial)
+        if indexes != tuple(sorted(set(indexes))) or any(
+            row["condition_name"] != condition
+            or index not in times
+            or float(row["time_ps"]) != times[index]
+            for row, index in zip(partial, indexes, strict=True)
+        ):
+            raise ArtifactValidationError(
+                "Native partial Rg source frames or times differ"
+            )
+
+
+def _check_contact_distances(
+    row: dict[str, str], columns: tuple[str, ...], *, optional: bool = False
+) -> None:
+    from mania.preprocessing.trajectory_contact_accumulator import _non_negative_number
+
+    for column in columns:
+        value = row[column].strip()
+        if optional and not value:
+            continue
+        try:
+            distance = float(value)
+        except ValueError as exc:
+            raise ArtifactValidationError(f"Invalid contact {column}") from exc
+        _non_negative_number(distance, column)
+
+
+def _retained_contact_rows(
+    rows: tuple[dict[str, str], ...],
+    condition: str,
+    identities: dict[int | str, _ResidueIdentity],
+    options: Contacts,
+) -> Iterator[tuple[int, tuple[int, int, str], dict[str, str]]]:
+    from mania.preprocessing.trajectory_contact_chemistry import (
+        typed_contact_distance_allowed,
+    )
+    from mania.preprocessing.trajectory_contacts import _CONTACT_PAIR_EDGE_TYPES
+    from mania.preprocessing.trajectory_protein_contact_export import (
+        _remember_identity,
+        _ResidueIdentity,
+    )
+
+    previous = None
+    for row in rows:
+        index = int(row["frame_index"])
+        i, j = (int(row["residue_index_" + suffix]) for suffix in ("i", "j"))
+        edge_type = row["edge_type"]
+        if row["condition"] != condition or edge_type not in _CONTACT_PAIR_EDGE_TYPES:
+            raise ArtifactValidationError(
+                "Contact frame condition or pair type differs from the producer"
+            )
+        _check_contact_distances(row, ("distance_A",))
+        distance_A = float(row["distance_A"])
+        if edge_type == "residue_contact":
+            if distance_A > options.cutoff_distance:
+                raise ArtifactValidationError(
+                    "Residue contact exceeds the effective distance cutoff"
+                )
+        elif not typed_contact_distance_allowed(edge_type, distance_A):
+            raise ArtifactValidationError(
+                f"Typed contact {edge_type} distance is outside its producer interval"
+            )
+        if not 0 <= i < j or not row["resname_i"] or not row["resname_j"]:
+            raise ArtifactValidationError("Invalid contact residue pair identity")
+        for idx, suffix in ((i, "i"), (j, "j")):
+            _remember_identity(
+                identities,
+                _ResidueIdentity(
+                    idx,
+                    row["resid_" + suffix],
+                    row["resname_" + suffix],
+                    row["segment_id_" + suffix],
+                ),
+            )
+        key = (i, j, edge_type)
+        if previous is not None and (index, key) <= previous:
+            raise ArtifactValidationError(
+                "Contact typed frame rows repeat or are out of order"
+            )
+        previous = (index, key)
+        yield index, key, row
+
+
+def _validate_native_contact_counts(
+    rows: tuple[dict[str, str], ...],
+    condition: str,
+    *,
+    frame_count: int | None,
+    options: object,
+    edges: tuple[dict[str, str], ...] | None,
+    aggregate: Path | None,
+) -> None:
+    """Reconcile the observed positives for a comparable native population."""
+    from collections import Counter
+
+    from mania.preprocessing.trajectory_contacts_export import (
+        _AGGREGATE_CSV_HEADER,
+        _TYPED_AGGREGATE_CSV_HEADER,
+    )
+    from mania.preprocessing.trajectory_protein_contact_export import _identity_row
+
+    if not isinstance(options, Contacts):
+        raise ArtifactValidationError("Retained contact rows lack contact options")
+    identities: dict[int | str, _ResidueIdentity] = {}
+    counts = Counter(
+        key
+        for _, key, _ in _retained_contact_rows(rows, condition, identities, options)
+    )
+    if frame_count is None:
+        return
+    if edges is not None:
+        expected = {
+            (i, j, edge_type): {
+                **_identity_row(condition, identities[i], identities[j]),
+                "edge_type": edge_type,
+                "contact_frame_count": count,
+                "sampled_frame_count": frame_count,
+                "contact_freq": count / frame_count,
+                "weight": count / frame_count,
+            }
+            for (i, j, edge_type), count in counts.items()
+            if count / frame_count >= options.min_frequency
+        }
+        for row in edges:
+            key = (
+                int(row["residue_index_i"]),
+                int(row["residue_index_j"]),
+                row["edge_type"],
+            )
+            fields = expected.pop(key, None)
+            if fields is None or any(row[k] != str(v) for k, v in fields.items()):
+                raise ArtifactValidationError(
+                    "Static contact frequencies contradict completed frame population"
+                )
+        if expected:
+            raise ArtifactValidationError(
+                "Static contact table lacks an edge meeting the frequency threshold"
+            )
+    if aggregate is None:
+        return
+
+    typed = any(edge_type != "residue_contact" for _, _, edge_type in counts)
+    columns = _TYPED_AGGREGATE_CSV_HEADER if typed else _AGGREGATE_CSV_HEADER
+    directions = set()
+    coverage: Counter[tuple[int, int, str]] = Counter()
+    for row in _read_frame_csv(aggregate, columns):
+        _check_contact_distances(row, ("minimum_distance", "mean_minimum_distance"))
+        source, target = (
+            int(row["source_residue_index"]),
+            int(row["target_residue_index"]),
+        )
+        edge_type = row.get("edge_type", "residue_contact")
+        key = (min(source, target), max(source, target), edge_type)
+        direction = (source, target, edge_type)
+        count = int(row["contact_frame_count"])
+        if row["total_frame_count"] != str(frame_count):
+            raise ArtifactValidationError("Contact aggregate denominator differs")
+        if (
+            direction in directions
+            or not 1 <= count <= counts[key]
+            or row["contact_frame_count"] != str(count)
+            or row["contact_frequency"] != str(count / frame_count)
+            or row["condition_name"] != condition
+            or row["atom_filter"] != options.atom_filter
+            or row["distance_unit"] != options.distance_unit
+        ):
+            raise ArtifactValidationError(
+                "Contact aggregate identity, count or frequency differs"
+            )
+        for side, index in (("source", source), ("target", target)):
+            residue = identities[index]
+            if (
+                row[f"{side}_residue_index"],
+                row[f"{side}_residue_id"],
+                row[f"{side}_resname"],
+                row[f"{side}_segid"],
+            ) != (
+                str(residue.residue_index),
+                residue.resid,
+                residue.resname,
+                residue.segment_id,
+            ):
+                raise ArtifactValidationError(
+                    "Contact aggregate residue identity differs"
+                )
+        directions.add(direction)
+        coverage[key] += count
+    # The per-frame exporter collapses the two orientations in a shared frame.
+    # Their counts must cover the union; they can overlap on any positive frame.
+    if any(coverage[key] < count for key, count in counts.items()):
+        raise ArtifactValidationError(
+            "Contact aggregate lacks edges or positive frames in retained observations"
+        )
 
 
 def _validate_frame_records(
@@ -969,7 +1548,23 @@ def _validate_frame_records(
                 )
             record = read_closed_model(base / reference.path, model)
             try:
-                bindings = recheck_frame_only_input(system, excluded_paths=owned_paths)
+                measured = {
+                    m.method_id
+                    for m in methods
+                    if m.status == "completed" or m.artifact_roles
+                }
+                bindings = recheck_frame_only_input(
+                    system,
+                    excluded_paths=owned_paths,
+                    measured_methods=tuple(
+                        row
+                        for row in plan.methods
+                        if row.identity == position.input_identity
+                        and row.method_id in measured
+                    )
+                    if system.preparation is not None
+                    else (),
+                )
                 physical_plan = record.validate_binding(
                     system, config.project, bindings, methods
                 )
@@ -1033,6 +1628,13 @@ def _validate_frame_records(
         raise ArtifactValidationError(
             "Frame evidence is not owned by a configured input"
         )
+    _validate_observed_runtime(provenance, runtime, observed_count)
+    return records
+
+
+def _validate_observed_runtime(
+    provenance: RunProvenance, runtime: RuntimeMetadata, observed_count: int
+) -> None:
     actual_count = runtime.performance.sampled_frame_count
     if (
         actual_count != observed_count
@@ -1046,7 +1648,6 @@ def _validate_frame_records(
         )
     ):
         raise ArtifactValidationError("Runtime performance contradicts frame evidence")
-    return records
 
 
 def _check_contact_observation_roster(
@@ -1135,12 +1736,14 @@ def _bind_verified_window_observations(
             )
 
 
-def _read_frame_csv(path: Path, columns: tuple[str, ...]) -> tuple[dict[str, str], ...]:
+def _read_frame_csv(
+    path: Path, columns: tuple[str, ...], *alternatives: tuple[str, ...]
+) -> tuple[dict[str, str], ...]:
     import csv
 
     with path.open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
-        if tuple(reader.fieldnames or ()) != columns:
+        if tuple(reader.fieldnames or ()) not in (columns, *alternatives):
             raise ArtifactValidationError(f"Frame table columns differ: {path.name}")
         rows = tuple(reader)
     if any(None in row or None in row.values() for row in rows):
@@ -1264,7 +1867,6 @@ def _validate_frame_contacts(
 ) -> None:
     from collections import Counter
 
-    from mania.constants import EDGE_TYPE_PRIORITY
     from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
     from mania.preprocessing.trajectory_contact_accumulator import (
         InteractionAccumulator,
@@ -1281,8 +1883,6 @@ def _validate_frame_contacts(
         PROTEIN_CONTACT_EDGE_COLUMNS,
         PROTEIN_CONTACT_PERFRAME_COLUMNS,
         _edge_row,
-        _remember_identity,
-        _ResidueIdentity,
     )
 
     layer = evidence.layers["contacts"]
@@ -1337,34 +1937,19 @@ def _validate_frame_contacts(
     accumulator = InteractionAccumulator()
     identities: dict[int | str, _ResidueIdentity] = {}
     distances: dict[tuple[int, int, str], list[float]] = {}
-    row_keys = []
     times = _frame_time_text(evidence)
-    for row in rows:
-        idx = int(row["frame_index"])
-        if (
-            row["condition"] != condition
-            or row["time_ps"] != times[idx]
-            or row["edge_type"] not in EDGE_TYPE_PRIORITY
+    for idx, (i, j, edge_type), row in _retained_contact_rows(
+        rows, condition, identities, options
+    ):
+        if hasattr(evidence, "contact_domain") and (
+            i not in evidence.contact_domain or j not in evidence.contact_domain
         ):
+            raise ArtifactValidationError("Pair outside observed domain")
+        if row["time_ps"] != times[idx]:
             raise ArtifactValidationError(
                 "Contact frame time, source or interaction differs"
             )
-        i, j = (int(row["residue_index_" + suffix]) for suffix in ("i", "j"))
-        if not 0 <= i < j or not row["resname_i"] or not row["resname_j"]:
-            raise ArtifactValidationError("Invalid contact residue pair identity")
-        for atom, suffix in ((i, "i"), (j, "j")):
-            _remember_identity(
-                identities,
-                _ResidueIdentity(
-                    atom,
-                    row["resid_" + suffix],
-                    row["resname_" + suffix],
-                    row["segment_id_" + suffix],
-                ),
-            )
-        edge_type = row["edge_type"]
         distance = float(row["distance_A"])
-        row_keys.append((idx, i, j, edge_type))
         accumulator.add(
             condition_name=condition,
             frame_index=idx,
@@ -1374,10 +1959,6 @@ def _validate_frame_contacts(
             distance_A=distance,
         )
         distances.setdefault((i, j, edge_type), []).append(distance)
-    if row_keys != sorted(set(row_keys)):
-        raise ArtifactValidationError(
-            "Contact typed frame rows repeat or are out of order"
-        )
     if layer.status != "completed":
         if not static.exists() and not aggregate.exists():
             return
@@ -1535,6 +2116,10 @@ def _validate_frame_rmsd_sources(
         for a in measurement.authority
         if a.role in ("topology", "trajectory")
     )
+    topology = "psf" if hasattr(evidence, "contact_domain") else "derived_psf"
+    trajectory = (
+        "dcd/" + evidence.identity.replica_id if topology == "psf" else "derived_dcd"
+    )
     expected = tuple(
         (
             role,
@@ -1543,8 +2128,8 @@ def _validate_frame_rmsd_sources(
             evidence.identity,
         )
         for role, source in (
-            ("topology", evidence.sources["derived_psf"]),
-            ("trajectory", evidence.sources["derived_dcd"]),
+            ("topology", evidence.sources[topology]),
+            ("trajectory", evidence.sources[trajectory]),
         )
     )
     if observed != expected:
@@ -2274,6 +2859,7 @@ def _validate_atomic_measurement(
     provenance: Any,
     *,
     frame_record: FrameEvidence | VerifiedFrameEvidence | None = None,
+    native_selection: _NativeSampling | None = None,
 ) -> None:
     from mania.preprocessing import run_execution as adapters
     from mania.preprocessing.run_execution import InputExecution
@@ -2375,6 +2961,10 @@ def _validate_atomic_measurement(
     sampling = getattr(measurement, "sampling", None)
     if frame_record is not None:
         _validate_frame_measurement(measurement, frame_record, method.method_id)
+        if sampling is not None:
+            samples = sampling.global_samples
+    elif native_selection is not None:
+        native_selection.check_measurement(measurement, method.method_id)
         if sampling is not None:
             samples = sampling.global_samples
     elif sampling is not None:

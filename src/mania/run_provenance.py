@@ -345,7 +345,12 @@ class PhysicalInputSamplingProvenance:
 
 
 def uses_time_aware_provenance(config: "RunConfig") -> bool:
-    return config.schema_version == "mania.run_config.v2" and any(
+    if config.schema_version == "mania.run_config.v3":
+        return True
+    return config.schema_version in {
+        "mania.run_config.v2",
+        "mania.run_config.v5",
+    } and any(
         system.physical_time is not None
         or (system.namd_input is not None and not system.frame_only)
         for system in config.systems
@@ -543,7 +548,7 @@ class ExploratoryRunProvenance(RunProvenance):
     def __post_init__(self) -> None:
         import json
 
-        from mania.run_config import RunConfig
+        from mania.run_config import CONDITIONAL_CONFIGS, RunConfig
         from mania.scientific_qualification import ScientificQualificationV1
 
         super().__post_init__()
@@ -553,18 +558,26 @@ class ExploratoryRunProvenance(RunProvenance):
             json.dumps(_thaw_json(self.resolved_configuration))
         )
         expected = (
-            "mania.run_config.v2"
+            CONDITIONAL_CONFIGS
+            if self.schema_version == "mania.run_provenance.v0.7"
+            else "mania.run_config.v5"
+            if self.schema_version == "mania.run_provenance.v0.8"
+            else "mania.run_config.v2"
             if self.schema_version
             in (
                 "mania.run_provenance.v0.3",
                 "mania.run_provenance.v0.4",
             )
+            else "mania.run_config.v3"
+            if self.schema_version
+            in ("mania.run_provenance.v0.5", "mania.run_provenance.v0.6")
             else "mania.run_config.v1"
         )
         if (
             self.workflow != "mania.run"
             or config.mode != "exploratory"
-            or config.schema_version != expected
+            or config.schema_version
+            not in (expected if isinstance(expected, tuple) else (expected,))
         ):
             raise ValueError("Exploratory provenance/config schema differs")
         if tuple(
@@ -581,8 +594,71 @@ class ExploratoryRunProvenance(RunProvenance):
 
 
 @dataclass(frozen=True)
+class NativeRunProvenance(ExploratoryRunProvenance):
+    """The native passport pins the prepared source, chemistry and clock bundle."""
+
+    schema_version: str = field(default="mania.run_provenance.v0.5", init=False)
+    native_bindings_sha256: str = field(kw_only=True)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        config = self.to_dict()["resolved_configuration"]
+        if not isinstance(config, dict) or (
+            self.native_bindings_sha256
+            != config["systems"][0]["namd_authority"]["bindings_sha256"]
+        ):
+            raise ValueError(
+                "Native passport differs from its configured source bundle"
+            )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            **super().to_dict(),
+            "native_bindings_sha256": self.native_bindings_sha256,
+        }
+
+
+def _check_input_samples(
+    samples: tuple[InputSamplingProvenance | PhysicalInputSamplingProvenance, ...],
+    conditions: tuple[str, ...],
+    qualification: "ScientificQualificationV1",
+) -> None:
+    if not isinstance(samples, tuple) or not all(
+        isinstance(sample, (InputSamplingProvenance, PhysicalInputSamplingProvenance))
+        for sample in samples
+    ):
+        raise ValueError("sampling_by_condition requires per-input sampling records")
+    if tuple(dict.fromkeys(sample.condition for sample in samples)) != conditions:
+        raise ValueError("Sampling conditions differ from started inputs")
+    from mania.scientific_qualification import ScientificQualificationV1
+
+    if type(qualification) is not ScientificQualificationV1:
+        raise ValueError("Exact typed scientific qualification required")
+    started = qualification.source_scopes[: len(samples)]
+    if tuple(s.input_identity for s in samples) != tuple(
+        s.input_identity for s in started
+    ):
+        raise ValueError("Sampling identities differ from started inputs")
+
+
+@dataclass(frozen=True)
+class NativeInputRunProvenance(NativeRunProvenance):
+    """Native sampling with a bound clock and the selector of each started input."""
+
+    schema_version: str = field(default="mania.run_provenance.v0.6", init=False)
+    sampling_by_condition: tuple[
+        InputSamplingProvenance | PhysicalInputSamplingProvenance, ...
+    ] = ()
+
+    def _validate_sampling(self) -> None:
+        _check_input_samples(
+            self.sampling_by_condition, self.conditions, self.scientific_qualification
+        )
+
+
+@dataclass(frozen=True)
 class _PerInputRunProvenance(ExploratoryRunProvenance):
-    """Bindings shared by the two per-input provenance records."""
+    """Per-input passports that also own derived frame evidence."""
 
     frame_evidence: tuple["ArtifactReference", ...] = field(kw_only=True)
     sampling_by_condition: tuple[
@@ -590,29 +666,20 @@ class _PerInputRunProvenance(ExploratoryRunProvenance):
     ] = ()
 
     def _validate_sampling(self) -> None:
-        samples = self.sampling_by_condition
-        if (
-            tuple(dict.fromkeys(sample.condition for sample in samples))
-            != self.conditions
-        ):
-            raise ValueError("Sampling conditions differ from started inputs")
+        _check_input_samples(
+            self.sampling_by_condition, self.conditions, self.scientific_qualification
+        )
 
     def __post_init__(self) -> None:
         from mania.run_summary import validate_frame_references
 
         super().__post_init__()
-        started = self.scientific_qualification.source_scopes[
-            : len(self.sampling_by_condition)
-        ]
-        if tuple(s.input_identity for s in self.sampling_by_condition) != tuple(
-            scope.input_identity for scope in started
-        ):
-            raise ValueError("Sampling identities differ from started inputs")
         if tuple(
             (ref.role, ref.path)
             for ref in validate_frame_references(
                 self.frame_evidence,
-                verified_segments=self.schema_version == "mania.run_provenance.v0.4",
+                verified_segments=self.schema_version
+                in {"mania.run_provenance.v0.4", "mania.run_provenance.v0.8"},
             )
         ) != tuple(
             (ref.role, ref.path)
@@ -649,15 +716,21 @@ class TimeAwareRunProvenance(_PerInputRunProvenance):
 
     schema_version: str = field(default="mania.run_provenance.v0.4", init=False)
 
+
+@dataclass(frozen=True)
+class ConditionalRunProvenance(ExploratoryRunProvenance):
+    schema_version: str = field(default="mania.run_provenance.v0.7", init=False)
+    sampling_by_condition: tuple[InputSamplingProvenance, ...] = ()
+
     def _validate_sampling(self) -> None:
-        samples = self.sampling_by_condition
-        if not isinstance(samples, tuple) or not all(
-            isinstance(
-                sample, (InputSamplingProvenance, PhysicalInputSamplingProvenance)
-            )
-            for sample in samples
-        ):
-            raise ValueError(
-                "sampling_by_condition requires per-input sampling records"
-            )
-        super()._validate_sampling()
+        _require_tuple(
+            self.sampling_by_condition, "sampling_by_condition", InputSamplingProvenance
+        )
+        _check_input_samples(
+            self.sampling_by_condition, self.conditions, self.scientific_qualification
+        )
+
+
+@dataclass(frozen=True)
+class PreparedRunProvenance(TimeAwareRunProvenance):
+    schema_version: str = field(default="mania.run_provenance.v0.8", init=False)

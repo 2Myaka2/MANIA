@@ -14,7 +14,7 @@ from mania.artifact_inventory import (
     ARTIFACT_INVENTORY_FILENAME,
     ARTIFACT_INVENTORY_KIND,
     ARTIFACT_INVENTORY_SCHEMA_VERSION,
-    FRAME_EVIDENCE_ROLE,
+    REQUIRED_DIGEST_ROLES,
     ArtifactChecksumMode,
     ArtifactDirection,
     ArtifactInventory,
@@ -149,7 +149,7 @@ def _metadata_entry(spec: ArtifactInventoryFileSpec) -> ArtifactInventoryEntry:
         byte_size=0,
         # Structural validation runs before I/O. Replace this placeholder with
         # the file digest before returning any inventory.
-        sha256="0" * 64 if spec.role == FRAME_EVIDENCE_ROLE else None,
+        sha256="0" * 64 if spec.role in REQUIRED_DIGEST_ROLES else None,
         condition=spec.condition,
     )
 
@@ -241,7 +241,7 @@ def build_artifact_inventory(
                 f"Could not inspect artifact '{entry.artifact_id}'."
             ) from None
         checksum = None
-        if checksum_mode == "sha256" or entry.role == FRAME_EVIDENCE_ROLE:
+        if checksum_mode == "sha256" or entry.role in REQUIRED_DIGEST_ROLES:
             try:
                 checksum = stream_file_sha256(spec.local_path)
                 after = spec.local_path.stat()

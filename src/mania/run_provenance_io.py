@@ -14,13 +14,17 @@ from mania.run_provenance import (
     RUN_PROVENANCE_FILENAME,
     RUN_PROVENANCE_KIND,
     RUN_PROVENANCE_SCHEMA_VERSION,
+    ConditionalRunProvenance,
     ConditionSamplingProvenance,
     EffectiveFrameSampling,
     ExploratoryRunProvenance,
     FrameOnlyRunProvenance,
     InputSamplingProvenance,
+    NativeInputRunProvenance,
+    NativeRunProvenance,
     PhysicalInputSamplingProvenance,
     PortableArtifactReference,
+    PreparedRunProvenance,
     RequestedFrameSampling,
     RunProvenance,
     RunProvenanceIssue,
@@ -153,6 +157,10 @@ def read_run_provenance(path: str | Path) -> RunProvenance:
         "mania.run_provenance.v0.2": ExploratoryRunProvenance,
         "mania.run_provenance.v0.3": FrameOnlyRunProvenance,
         "mania.run_provenance.v0.4": TimeAwareRunProvenance,
+        "mania.run_provenance.v0.5": NativeRunProvenance,
+        "mania.run_provenance.v0.6": NativeInputRunProvenance,
+        "mania.run_provenance.v0.7": ConditionalRunProvenance,
+        "mania.run_provenance.v0.8": PreparedRunProvenance,
     }
     schema = data.get("schema_version")
     if not isinstance(schema, str) or schema not in models:
@@ -178,13 +186,18 @@ def read_run_provenance(path: str | Path) -> RunProvenance:
             and values["resolved_configuration"].get("mode") == "exploratory"
         ):
             raise ValueError("Exploratory provenance requires v0.2")
-        per_input = model in (FrameOnlyRunProvenance, TimeAwareRunProvenance)
-        if per_input:
+        derived = model in (
+            FrameOnlyRunProvenance,
+            TimeAwareRunProvenance,
+            PreparedRunProvenance,
+        )
+        if derived:
             from mania.run_summary import decode_frame_references
 
             values["frame_evidence"] = decode_frame_references(
                 values["frame_evidence"],
-                verified_segments=model is TimeAwareRunProvenance,
+                verified_segments=model
+                in (TimeAwareRunProvenance, PreparedRunProvenance),
             )
         values.pop("schema_version")
         values.pop("kind")
@@ -199,7 +212,15 @@ def read_run_provenance(path: str | Path) -> RunProvenance:
             values[name] = tuple(_provenance_array(values[name]))
         values["sampling_by_condition"] = tuple(
             _read_condition_sampling(
-                item, per_input=per_input, time_aware=model is TimeAwareRunProvenance
+                item,
+                per_input=derived
+                or model in (NativeInputRunProvenance, ConditionalRunProvenance),
+                time_aware=model
+                in (
+                    TimeAwareRunProvenance,
+                    NativeInputRunProvenance,
+                    PreparedRunProvenance,
+                ),
             )
             for item in _provenance_array(values["sampling_by_condition"])
         )
@@ -263,6 +284,8 @@ def write_run_provenance(
     if type(provenance) not in (
         RunProvenance,
         ExploratoryRunProvenance,
+        NativeRunProvenance,
+        NativeInputRunProvenance,
         FrameOnlyRunProvenance,
         TimeAwareRunProvenance,
     ):

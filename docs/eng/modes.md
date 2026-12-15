@@ -1,5 +1,7 @@
 # Choosing a mode
 
+[Conditional exports and prepared segments](reconstruction.md) describes the separate Exploratory run configurations v6 and v5. Conditional runs have no method presets.
+
 A mode selects a request preset, not a level of scientific approval. All modes
 use the same underlying methods and numerical contracts. For a first run use the
 [synthetic copied-workspace tutorial](quickstart.md#copy); for your own system
@@ -116,8 +118,7 @@ Automatic Rg is disabled. Explicit Rg retains selection/mass/input checks;
 unverified PBC remains scientifically unestablished. Generic RMSD still needs
 reference and correspondence; legacy mapped-Cα retains its prepared-input rules.
 Comparisons, replicas, replay, QC and explicitly selected NaPi2b remain possible
-with complete compatible sources. No internal MIC, wrap, unwrap or centering is
-performed. Raw Cartesian distances may be physically unsuitable.
+with complete compatible sources. Run modes apply no internal MIC, wrap, unwrap or centering. Raw Cartesian distances may be physically unsuitable.
 
 Only Exploratory accepts `pbc.mode: unverified` with a meaningful `declaration`;
 preparation evidence cannot accompany that mode. Verified nonperiodic/prepared

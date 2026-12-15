@@ -43,8 +43,7 @@ def build_aromatic_ring_geometry(
     if len(coordinates) < 3:
         return None
     if any(
-        len(coordinate) != 3
-        or any(not math.isfinite(value) for value in coordinate)
+        len(coordinate) != 3 or any(not math.isfinite(value) for value in coordinate)
         for coordinate in coordinates
     ):
         return None
@@ -72,8 +71,7 @@ def build_aromatic_ring_geometry(
     second_eigenvalue = eigenvalues[ordered_indexes[1]]
     if (
         largest_eigenvalue <= _GEOMETRY_TOLERANCE
-        or second_eigenvalue
-        <= _GEOMETRY_TOLERANCE * max(1.0, largest_eigenvalue)
+        or second_eigenvalue <= _GEOMETRY_TOLERANCE * max(1.0, largest_eigenvalue)
     ):
         return None
 
@@ -120,13 +118,21 @@ def classify_aromatic_pi_angle(normal_angle_deg: float) -> str | None:
     return None
 
 
+def aromatic_pi_distance_allowed(distance_A: float) -> bool:
+    return distance_A <= AROMATIC_PI_MAX_CENTROID_DISTANCE_A
+
+
+def cation_pi_distance_allowed(distance_A: float) -> bool:
+    return distance_A < CATION_PI_MAX_DISTANCE_A
+
+
 def detect_aromatic_pi_geometry(
     first_ring: AromaticRingGeometry,
     second_ring: AromaticRingGeometry,
 ) -> AromaticPiGeometry | None:
     """Return accepted aromatic π–π geometry for two rings."""
     distance = coordinate_distance(first_ring.centroid, second_ring.centroid)
-    if distance > AROMATIC_PI_MAX_CENTROID_DISTANCE_A:
+    if not aromatic_pi_distance_allowed(distance):
         return None
     angle = sign_invariant_normal_angle_deg(
         first_ring.normal,
@@ -150,7 +156,7 @@ def detect_cation_pi_distance(
 ) -> float | None:
     """Return cation-to-centroid distance when strictly below 6.0 Å."""
     distance = coordinate_distance(cation_center, ring_centroid)
-    if distance >= CATION_PI_MAX_DISTANCE_A:
+    if not cation_pi_distance_allowed(distance):
         return None
     return distance
 
@@ -158,10 +164,7 @@ def detect_cation_pi_distance(
 def coordinate_distance(first: Coordinate, second: Coordinate) -> float:
     """Return Euclidean distance between two 3D coordinates."""
     return math.sqrt(
-        sum(
-            (left - right) ** 2
-            for left, right in zip(first, second, strict=True)
-        )
+        sum((left - right) ** 2 for left, right in zip(first, second, strict=True))
     )
 
 
@@ -218,8 +221,7 @@ def _symmetric_eigendecomposition(
     """Diagonalize one real symmetric 3×3 matrix with Jacobi rotations."""
     values = [row[:] for row in matrix]
     vectors = [
-        [1.0 if row == column else 0.0 for column in range(3)]
-        for row in range(3)
+        [1.0 if row == column else 0.0 for column in range(3)] for row in range(3)
     ]
     off_diagonal_pairs = ((0, 1), (0, 2), (1, 2))
     for _ in range(_JACOBI_MAX_ITERATIONS):
@@ -230,9 +232,7 @@ def _symmetric_eigendecomposition(
         off_diagonal = values[row][column]
         if abs(off_diagonal) <= _GEOMETRY_TOLERANCE:
             break
-        tau = (
-            values[column][column] - values[row][row]
-        ) / (2.0 * off_diagonal)
+        tau = (values[column][column] - values[row][row]) / (2.0 * off_diagonal)
         tangent = (
             1.0
             if tau == 0.0

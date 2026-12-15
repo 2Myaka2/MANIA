@@ -142,7 +142,7 @@ def _segment(raw, label, start, xyz, *, restart):
     return SegmentInput(label, conf, log, dcd)
 
 
-def prepare_fixture(root, *, records=True):
+def prepare_fixture(root, *, records=True, solvent_origin=(0, 3, 3)):
     """Create a fresh workspace. Set records=False to exercise the preparation CLI."""
     root = Path(root).absolute()
     root.mkdir(exist_ok=False)
@@ -156,7 +156,7 @@ def prepare_fixture(root, *, records=True):
     _write_psf(prepared / "derivative.psf", [atoms[i] for i in slots])
     frames = np.asarray(
         [
-            [(0, 0, 0), (d, 0, 0), (0, 14, 1), (12, 0, 7), (0, 3, 3)]
+            [(0, 0, 0), (d, 0, 0), (0, 14, 1), (12, 0, 7), solvent_origin]
             for d in (3.75, 12, 3.75, 11, 6, 4)
         ],
         dtype=np.float32,

@@ -1,5 +1,7 @@
 # Commands, plans and progress
 
+[Conditional exports and prepared segments](reconstruction.md) describes the separate Exploratory run configurations v6 and v5. Conditional runs have no method presets.
+
 Use an installed environment. [Quickstart](quickstart.md) shows the Bash/Linux
 copying procedure. Paths below are placeholders for an independent workspace.
 
@@ -20,12 +22,15 @@ supported arguments. The public CLI has no expert aliases or WANIA commands.
 
 | Command | What to read or supply |
 | --- | --- |
+| `mania prepare-native discover / prepare / review / resume / revalidate` | Discovery reads metadata without MDAnalysis. Full preparation needs the optional MD reader. A blocked draft exits 3. Revalidation of changed native evidence exits 4. Inspect the complete method roster in `readiness.json`. [Native workflow](namd-inspection.md#native-preparation) |
+| `mania diagnose-export scan / read / revalidate / review` | Test ordered proposals, inspect a local record or verify sources explicitly. [Guide and example](diagnose-export.md) |
+| `mania reconstruct review / acknowledge` | Read a proposed local-frame scope in an inert v2 review. To issue a v6 Exploratory YAML, pass `--review FILE`, `--accept-uncertain-order`, `--reviewer`, `--decision` and `--pbc` with the reviewed scope. A blocked prerequisite exits 3. [Conditional workflow](reconstruction.md) |
 | `mania inspect --engine namd --psf INPUT.psf --dcd INPUT.dcd --format json` | Reads the files independently. Check `run_readiness` and `issues` even on exit 0. A partial inspection returns 2. Add `--preflight` for exit 3 on blocked readiness. Here `--verify-derived` requires `--derived-record`. |
-| `mania inspect --config RUN.yaml --preflight --format json` | Checks a complete request with an explicit derived input. An admitted bounded check reports `coordinate_proof: deferred`. A blocked request exits 3 even without `--preflight`. |
-| `mania inspect --config RUN.yaml --verify-derived --format json` | Reopens the bound sources, checks hashes and compares every exported coordinate slot. Inspect `outcome`, `verification` and each input’s `coordinate_proof`. Execution requires this proof even if bounded planning succeeded. |
+| `mania inspect --config RUN.yaml --preflight --format json` | Plans a prepared native v3 request, a conditional v6 request or a request with an explicit derived input. Native v3 lists deferred method checks. Conditional v6 reports eligibility from bounded checks. For an explicit derivative, `coordinate_proof` is `deferred`. A blocked configured request exits 3 with or without `--preflight`. |
+| `mania inspect --config RUN.yaml --verify-derived --format json` | Reopens the sources and checks all applicable coordinates. Inspect each derived input’s `coordinate_proof` or the conditional report’s `eligibility`. Conditional verification applies to the acknowledged hypothesis. Use `mania prepare-native revalidate --config RUN.yaml` for full verification of native v3 evidence. |
 | `mania prepare-segments` followed by `mania prepare-order` | First verify original writes and the checkpoint chain. Then verify the atom and frame export against that lineage. Each command writes a new evidence file. |
 
-Use either a config or individual source arguments. Combining `--config` with `--psf`, `--dcd`, `--method`, `--source-root` or another individual role is a usage error (exit 2). `--preflight` and `--verify-derived` can be combined. Preparation returns 0 on success, 3 on an evidence or destination error, and 2 for invalid CLI syntax. Cancellation returns 130. [Diagnostic walkthrough](namd-inspection.md#synthetic) · [Complete preparation commands and relocation](namd-inspection.md#verified-segments)
+Use either a config or individual source arguments. Combining `--config` with `--psf`, `--dcd`, `--method`, `--source-root` or another individual role is a usage error (exit 2). `--preflight` and `--verify-derived` can be combined. `prepare-segments` and `prepare-order` return 0 on success, 3 on an evidence or destination error, and 2 for invalid CLI syntax. Cancellation returns 130. [Diagnostic walkthrough](namd-inspection.md#synthetic) · [Complete preparation commands and relocation](namd-inspection.md#verified-segments)
 
 <a id="dry-run"></a>
 ## Dry-run is a plan
@@ -35,7 +40,7 @@ Use either a config or individual source arguments. Combining `--config` with `-
 | `--config PATH` | Required strict YAML; inputs and outputs bind to its directory |
 | `--dry-run` | Read-only bounded checks and human-readable text by default |
 | `--dry-run --format text` | Explicit human text, same default presentation |
-| `--dry-run --format json` | Complete plan on stdout. Native inputs use `mania.run_plan.v1`, frame-only uses v2, and verified segments use v3. |
+| `--dry-run --format json` | Complete plan on stdout. Historical native inputs use `mania.run_plan.v1`, frame-only uses v2, verified segments use v3 and native 3.0.3 preparation uses v4. Conditional v5 and prepared segments v6. |
 | `artifacts validate --root PATH` | Validate an explicit existing result root |
 
 For `mania run`, `--format json` requires `--dry-run`; using it for execution exits **2** before
@@ -104,6 +109,13 @@ consume Exploratory upstreams as scientifically authoritative evidence.
 Failure/cancellation preserves owned partial outputs and available error records.
 A preflight failure may occur before a result root exists. Output reuse defaults
 to rejection; explicit YAML overwrite still requires ownership and safety checks.
+
+
+After an explicit overwrite or exit 130, check the reported run ID, root and
+stored status. The report distinguishes a published run, a discarded attempt,
+prior recovery files and an unverified outcome. Verify the archive at the
+reported path before retrying.
+See [Result publication and replacement](outputs.md#publication).
 
 ---
 

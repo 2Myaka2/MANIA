@@ -101,6 +101,11 @@ def load_single_condition_runtime(
                 "The scientific runtime could not load the declared "
                 "topology and trajectory files."
                 + (f" Derived NAMD admission: {exc}" if derived_system else "")
+                + (
+                    f" Native NAMD admission: {exc}"
+                    if namd_authority and namd_authority.native_system
+                    else ""
+                )
             ),
             path=runtime_input.topology_path,
         )

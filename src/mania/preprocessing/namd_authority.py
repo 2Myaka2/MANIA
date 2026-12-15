@@ -28,6 +28,15 @@ class AuthorityModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
+def require_namd_input_formats(
+    psf: Path | None = None, dcd: Path | None = None
+) -> None:
+    if (psf is not None and psf.suffix.lower() != ".psf") or (
+        dcd is not None and dcd.suffix.lower() != ".dcd"
+    ):
+        raise ValueError("NAMD authority requires explicit PSF/DCD inputs")
+
+
 class SourceIdentity(AuthorityModel):
     path: Text
     size_bytes: PositiveInt
@@ -703,12 +712,19 @@ def _chemistry_entries(
     reviews: dict[str, ReviewedAssignment],
     supplied: dict[str, ElementEntry] | None,
     duplicate_reviews: set[str],
+    *,
+    reconcile_masses: bool = False,
+    projected: bool = False,
 ) -> tuple[ElementEntry, ...]:
     malformed: set[str | None] = set()
 
     def problem(
         key: str | None, source: SourceIdentity, line: int | None, reason: str
     ) -> None:
+        # Short MASS lines can fail syntax before the parser filters by type.
+        # Only projections split the population. Unattributed errors affect both.
+        if projected and key is not None and key not in evidence.counts:
+            return
         malformed.add(key)
         where = str(Path(source.path).relative_to(root))
         if line is None:
@@ -751,6 +767,13 @@ def _chemistry_entries(
             f"{Path(d.source.path).relative_to(root)}:{d.line}" for d in rows
         )
         try:
+            if (
+                reconcile_masses
+                and len({Decimal(d.mass.lower().replace("d", "e")) for d in rows}) > 1
+            ):
+                raise _DefinitionError(
+                    "conflicting", "Conflicting MASS values for one used type"
+                )
             direct = definition_elements(rows)
         except _DefinitionError as exc:
             evidence.type(key, exc.status, rows)

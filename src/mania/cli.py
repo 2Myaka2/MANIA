@@ -23,6 +23,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--version", action="version", version=f"mania {__version__}")
     commands = parser.add_subparsers(dest="command")
+    from mania.preprocessing.namd_diagnostic_cli import add_diagnostic_parser
+    from mania.preprocessing.namd_native_prepare import add_parser as add_native_parser
+    from mania.preprocessing.namd_reconstruction_cli import (
+        add_parser as add_reconstruction,
+    )
+
+    add_reconstruction(commands)
+    add_native_parser(commands)
+    add_diagnostic_parser(commands)
     run_parser = commands.add_parser(
         "run", help="Execute a configured scientific workflow"
     )
@@ -42,7 +51,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "inspect", help="Inspect NAMD input evidence without starting a run"
     )
     inspection.add_argument(
-        "--config", type=Path, help="Inspect a complete derived-input run configuration"
+        "--config",
+        type=Path,
+        help="Inspect a prepared native or verified derived run configuration",
     )
     inspection.add_argument("--engine", choices=("namd",))
     inspection.add_argument("--psf", type=Path, help="PSF to inspect")
@@ -143,6 +154,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     validation.add_argument("--root", required=True)
     args = parser.parse_args(argv)
+    if args.command == "reconstruct":
+        from mania.preprocessing.namd_reconstruction_cli import command as reconstruct
+
+        return reconstruct(args)
+    if args.command == "diagnose-export":
+        from mania.preprocessing.namd_diagnostic_cli import diagnostic_command
+
+        return diagnostic_command(args)
+    if args.command == "prepare-native":
+        from mania.preprocessing.namd_native_prepare import command
+
+        return command(args)
     if args.command is None:
         parser.print_help()
         return 0
@@ -276,7 +299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.preflight and observation.run_readiness == "blocked":
             return 3
         return observation.exit_code
-    from mania.cli_presentation import ProgressRenderer, format_plan
+    from mania.cli_presentation import ProgressRenderer, cleanup_warning, format_plan
     from mania.result_readers import ArtifactValidationError, validate_run_artifacts
     from mania.run_config import (
         RunConfigError,
@@ -332,6 +355,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config, executed.summary.scientific_qualification, inherited_only=True
             )
         print(presenter.finish(executed))
+        if executed.cleanup_warning is not None:
+            print(cleanup_warning(executed.cleanup_warning), file=sys.stderr)
         return 0
     except RunConfigError as exc:
         print(f"MANIA BLOCKED: {exc}", file=sys.stderr)
@@ -344,10 +369,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 4
     except RunMetadataPublicationError as exc:
         print(f"MANIA: {exc}", file=sys.stderr)
+        if exc.attempt_id is not None:
+            from mania.cli_presentation import discarded_generation
+
+            print(
+                discarded_generation(
+                    exc.attempt_id, exc.previous, exc.recovery, exc.unverified_paths
+                ),
+                file=sys.stderr,
+            )
         return exc.exit_code
     except RunExecutionError as exc:
         if presenter is not None:
             print(presenter.finish(exc.result, exit_code=exc.exit_code))
+        if exc.result.cleanup_warning is not None:
+            print(cleanup_warning(exc.result.cleanup_warning), file=sys.stderr)
         if exc.result.summary.mode == "exploratory":
             _warn_exploratory(
                 exc.result.plan.effective_parameters,

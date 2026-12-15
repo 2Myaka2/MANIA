@@ -156,6 +156,15 @@ class VerifiedRunSummary(FrameOnlyRunSummary):
     _verified_segments: ClassVar[bool] = True
 
 
+class ConditionalRunSummary(ExploratoryRunSummary):
+    schema_version: Literal["mania.run_summary.v5"] = "mania.run_summary.v5"  # type: ignore[assignment]
+    conditional: dict[str, object]
+
+
+class PreparedRunSummary(VerifiedRunSummary):
+    schema_version: Literal["mania.run_summary.v6"] = "mania.run_summary.v6"  # type: ignore[assignment]
+
+
 def overall_status(
     methods: tuple[MethodStatus, ...],
 ) -> Literal[

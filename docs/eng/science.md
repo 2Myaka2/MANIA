@@ -106,7 +106,8 @@ verdict: the intended complete protein must have a suitable unbroken
 representation for the actual operation. Nonzero cell metadata contradicts a
 nonperiodic declaration. Box metadata alone does not establish suitability.
 
-There is no internal MIC, wrap, unwrap, centering or coordinate mutation.
+Only [export diagnostics](diagnose-export.md) compare raw and minimum-image distances for flagged pairs.
+Scientific methods perform no internal MIC, wrap, unwrap, centering or coordinate mutation.
 Cartesian distances across a periodic boundary can therefore be physically wrong.
 Exploratory can explicitly declare unverified PBC, preserving every other method
 prerequisite and marking the result unqualified. Automatic Rg is disabled there;

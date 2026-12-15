@@ -275,6 +275,10 @@ def consume_provenance(
     from mania.run_summary import FrameOnlyRunSummary
 
     provenance = read_run_provenance(path)
+    if provenance.schema_version == "mania.run_provenance.v0.7":
+        raise ValueError(
+            "Conditional reconstruction cannot supply verified upstream evidence"
+        )
     qualification = getattr(provenance, "scientific_qualification", None)
     current = _CONSUMPTION.get()
     if qualification is not None and (current is None or current.mode != "exploratory"):
@@ -684,6 +688,17 @@ def warning_records(
             }
             for s in config.systems
             if s.pbc.mode == "unverified"
+        ),
+        *(
+            {
+                "severity": "warning",
+                "code": "CONDITIONAL_RECONSTRUCTION",
+                "input_identity": s.identity(config.project).to_dict(),
+                "message": "Unverified coordinate order, local frames only. Hypothesis "
+                + s.reconstruction.hypothesis_sha256,
+            }
+            for s in config.systems
+            if getattr(s, "reconstruction", None)
         ),
         *inherited,
     )

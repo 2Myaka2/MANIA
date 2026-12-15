@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -30,15 +31,26 @@ from mania.preprocessing.trajectory_runtime import (
     PreprocessingConditionLoadResult,
     PreprocessingConditionRuntimeInput,
 )
-from mania.run_config import QC, RMSD, RunConfig, RunPreflightError, System
+from mania.run_config import (
+    QC,
+    RMSD,
+    NativeAuthority,
+    RunConfig,
+    RunPreflightError,
+    System,
+)
 
 if TYPE_CHECKING:
+    from mania.preprocessing.namd_native_control import NativeSourceGuard
     from mania.preprocessing.namd_runtime import FrameOnlyBindings
     from mania.preprocessing.physical_time_execution import (
         PreprocessingTemporalExecution,
     )
     from mania.preprocessing.physical_time_sampling import (
         ResolvedPhysicalTimeSamplingPlan,
+    )
+    from mania.preprocessing.trajectory_contacts import (
+        PreprocessingConditionContactsResult,
     )
 
 
@@ -72,7 +84,11 @@ def validate_authorities(
     protected_paths: list[Path] = []
 
     def check_authority(root: Path, authority: AuthorityBinding) -> None:
-        if config.schema_version == "mania.run_config.v2":
+        if config.schema_version in {
+            "mania.run_config.v2",
+            "mania.run_config.v5",
+            "mania.run_config.v6",
+        }:
             path = binding_path(root, authority.path)
             require_bounded_authority_file(path, bounded_trajectory_paths)
             protected_paths.append(path)
@@ -149,7 +165,9 @@ def validate_authorities(
                         "External RMSD documents require the declared "
                         "shared authority root"
                     )
-            if system.namd_authority:
+            if system.namd_authority and not isinstance(
+                system.namd_authority, NativeAuthority
+            ):
                 from mania.preprocessing.namd_authority import (
                     ElementControl,
                     TimeControl,
@@ -210,7 +228,7 @@ def validate_authorities(
                     None,
                 ),
             ]
-            for path in set(p for p in annotations if p is not None):
+            for path in dict.fromkeys(p for p in annotations if p is not None):
                 if ref is None or mapping is None:
                     raise ValueError("Annotations require reference and mapping")
                 table = read_system_annotations(path, reference=ref)
@@ -334,7 +352,10 @@ class _TrajectoryGuard:
             dimensions = timestep.dimensions
             if dimensions is not None and any(float(v) != 0.0 for v in dimensions[:3]):
                 raise ValueError("Unit cell contradicts explicit nonperiodicity")
-        frame_only = getattr(self.system, "frame_only", False)
+        frame_only = (
+            getattr(self.system, "frame_only", False)
+            or getattr(self.system, "reconstruction", None) is not None
+        )
         if frame_only or self.exact_times_ps is not None:
             if type(timestep.frame) is not int or timestep.frame != index:
                 raise ValueError("Reader returned a different file frame index")
@@ -360,7 +381,10 @@ class _RuntimeGuard:
 
         self._runtime = runtime
         self.exact_times_ps = verified_exact_times_ps(runtime.trajectory)
-        if system.verified_segments and (
+        has_bound_clock = system.verified_segments or isinstance(
+            system.namd_authority, NativeAuthority
+        )
+        if has_bound_clock and (
             self.exact_times_ps is None
             or len(self.exact_times_ps) != len(runtime.trajectory)
         ):
@@ -369,7 +393,7 @@ class _RuntimeGuard:
             runtime,
             system,
             cancel,
-            exact_times_ps=self.exact_times_ps if system.verified_segments else None,
+            exact_times_ps=self.exact_times_ps if has_bound_clock else None,
         )
 
     def __getattr__(self, name: str) -> Any:
@@ -383,6 +407,8 @@ def load_runtime(
     execution_condition: str | None = None,
     verified_bindings: FrameOnlyBindings | None = None,
     excluded_paths: tuple[Path, ...] = (),
+    native_guard: NativeSourceGuard | None = None,
+    projection: Any = None,
 ) -> PreprocessingConditionLoadResult:
     from mania.preprocessing.namd_runtime import NAMDControlPaths
     from mania.preprocessing.trajectory_loader import load_single_condition_runtime
@@ -391,13 +417,48 @@ def load_runtime(
         raise RunPreflightError(
             "Trajectory execution requires the optional MDAnalysis dependency"
         )
+    if system.reconstruction:
+        from mania.preprocessing.trajectory_loader import _runtime_type
+        from mania.preprocessing.trajectory_runtime import PreprocessingConditionRuntime
+
+        if projection is None:
+            raise RunPreflightError("Conditional runtime requires source replay")
+        projection.check()
+        u = projection.universe
+        label = execution_condition or system.condition or system.id
+        return PreprocessingConditionLoadResult(
+            condition_name=label,
+            runtime_input=PreprocessingConditionRuntimeInput(
+                condition_name=label,
+                topology_path=system.topology,
+                trajectory_paths=system.trajectories,
+            ),
+            runtime=PreprocessingConditionRuntime(
+                condition_name=label,
+                runtime_object=_RuntimeGuard(u, system, cancel),
+                runtime_type=_runtime_type(u),
+                topology_path=system.topology,
+                trajectory_paths=system.trajectories,
+            ),
+            issues=(),
+            status="loaded",
+        )
     control = (
         NAMDControlPaths(
-            system.namd_authority.elements_path, system.namd_authority.time_path
+            system.namd_authority.elements_path,
+            system.namd_authority.time_path,
+            system if isinstance(system.namd_authority, NativeAuthority) else None,
         )
         if system.namd_authority
         else None
     )
+    if control and control.native_system:
+        from mania.preprocessing.namd_native_control import NativeSourceGuard
+
+        native_guard = native_guard or NativeSourceGuard.capture(system)
+        if native_guard.system != system:
+            raise RunPreflightError("Native source guard belongs to another input")
+        native_guard.assert_unchanged()
     result = load_single_condition_runtime(
         PreprocessingConditionRuntimeInput(
             condition_name=execution_condition or system.condition or system.id,
@@ -415,6 +476,8 @@ def load_runtime(
         )
     # The controller owns the reader only after this function returns.
     try:
+        if native_guard is not None:
+            native_guard.assert_unchanged()
         _check_loaded_binding(
             system, result.runtime.frame_bindings, excluded_paths=excluded_paths
         )
@@ -816,6 +879,26 @@ def _attempt_measurement(
             ledger.finish(method, index, row_count=row_count)
 
 
+def _contact_population_failure(result: PreprocessingConditionContactsResult) -> str:
+    # Bound diagnostic text independently of the number of source frames or issues.
+    frame_issues = (
+        (frame.frame_index, issue)
+        for frame in result.frame_results
+        for issue in frame.issues
+    )
+    details = [
+        f"frame {index} ({issue.kind}, {issue.field}): {issue.message}"[:256].rstrip()
+        for index, issue in islice(frame_issues, 3)
+    ]
+    details.extend(
+        f"{issue.field} ({issue.kind}): {issue.message}"[:256].rstrip()
+        for issue in result.issues[:3]
+    )
+    return "Contact execution did not complete the requested frame population. " + (
+        "; ".join(details) or "No complete contact population was returned."
+    )
+
+
 def execute_contacts(
     execution: InputExecution,
     loaded: PreprocessingConditionLoadResult,
@@ -827,6 +910,7 @@ def execute_contacts(
     from mania.preprocessing.trajectory_contacts import (
         PreprocessingConditionContactsResult,
         PreprocessingContactDetectionOptions,
+        PreprocessingContactFrameResult,
         compute_condition_contacts,
     )
     from mania.preprocessing.trajectory_frame_sampling import (
@@ -845,6 +929,8 @@ def execute_contacts(
 
     system = execution.system
     ledger = execution.values.get("frame_evidence")
+    native = isinstance(system.namd_authority, NativeAuthority)
+    require_complete = native or ledger is not None
     frame_options = system.frames
     indexes = execution.values.get("selected_indexes", frame_options.indexes)
     sampling = (
@@ -874,6 +960,13 @@ def execute_contacts(
         source = _ResolvedMethodFrames(
             ledger, "contacts", cast(Any, loaded.runtime.runtime_object).trajectory
         )
+    # Keep finished native rows if the next frame or a progress callback interrupts.
+    native_frames: list[PreprocessingContactFrameResult] = []
+    frame_observer: Callable[[PreprocessingContactFrameResult], None] | None = (
+        source.observed if source is not None else None
+    )
+    if native and retain:
+        frame_observer = native_frames.append
     error: BaseException | None = None
     try:
         result = compute_condition_contacts(
@@ -885,25 +978,34 @@ def execute_contacts(
             progress_callback=progress,
             resolved_frames=source,
             resolved_time_available=system.verified_segments,
-            frame_result_observer=source.observed if source is not None else None,
+            frame_result_observer=frame_observer,
         )
     except (Exception, KeyboardInterrupt) as exc:
-        if source is None:
+        if source is not None:
+            source.abort(exc)
+            finished = source.rows
+        elif native:
+            finished = native_frames
+        else:
             raise
-        source.abort(exc)
         error = exc
         result = PreprocessingConditionContactsResult(
             loaded.condition_name,
             detection,
-            frame_results=tuple(source.rows),
-            status="partial" if source.rows else "failed",
+            frame_results=tuple(finished),
+            status="partial" if finished else "failed",
         )
     execution.values["contact_options"] = options
     execution.values["contacts"] = result
     edge_rows, frame_rows = _artifact_rows(
-        result, require_complete_population=ledger is not None
+        result, require_complete_population=require_complete
     )
     complete = result.passed and bool(result.frame_results)
+    if require_complete and not complete:
+        if native:
+            execution.values["contact_population_incomplete"] = True
+        if error is None:
+            error = ValueError(_contact_population_failure(result))
     if ledger is not None:
         counts = Counter(row["frame_index"] for row in frame_rows)
         for frame in result.frame_results:
@@ -926,29 +1028,22 @@ def execute_contacts(
         path = directory / "protein_contacts_perframe.csv"
         try:
             _write_csv(path, PROTEIN_CONTACT_PERFRAME_COLUMNS, frame_rows)
-        except (OSError, KeyboardInterrupt):
-            if ledger is not None:
+        except (OSError, csv.Error, KeyboardInterrupt) as exc:
+            if require_complete:
                 execution.values["contact_perframe_write_failed"] = True
+            if require_complete and isinstance(error, KeyboardInterrupt):
+                raise error from exc
+            if native and error is not None and isinstance(exc, Exception):
+                raise ValueError(
+                    f"{error}. Could not retain frame rows: {exc}".strip()
+                ) from exc
             raise
         execution.artifacts.append(("protein_contacts_perframe", path, None))
 
-    if ledger is not None and retain and result.frame_results:
+    if require_complete and retain and result.frame_results:
         retain_rows()
     if error is not None:
         raise error
-    if ledger is not None and not complete:
-        reasons = (
-            *(issue.message for issue in result.issues),
-            *(
-                issue.message
-                for frame in result.frame_results
-                for issue in frame.issues
-            ),
-        )
-        raise ValueError(
-            "Contact execution did not complete the requested frame population: "
-            + "; ".join(dict.fromkeys(reasons))
-        )
     if ledger is not None and ledger.has_missing:
         # Retain observed rows for the resolved points. A full-population aggregate
         # would give the absent observations an unsupported denominator.
@@ -989,21 +1084,25 @@ def execute_contacts(
         aggregate = _write_contact_aggregates(
             result,
             aggregate_path,
-            include_failed_frames=ledger is None,
-            require_complete_population=ledger is not None,
-            raise_on_write_error=ledger is not None,
+            include_failed_frames=not require_complete,
+            require_complete_population=require_complete,
+            raise_on_write_error=require_complete,
         )
     except (OSError, csv.Error, KeyboardInterrupt):
-        if ledger is not None:
+        if require_complete:
             execution.values["contact_aggregate_write_failed"] = True
         raise
     if aggregate.passed:
         execution.artifacts.append(("contact_edges", aggregate_path, None))
-    elif ledger is not None:
+    elif require_complete:
         execution.values["contact_aggregate_write_failed"] = True
+        detail = "; ".join(
+            f"{issue.kind}: {issue.message}"[:256].rstrip()
+            for issue in aggregate.issues[:3]
+        )
         raise ValueError(
-            "Contact aggregate publication failed: "
-            + "; ".join(f"{issue.kind}: {issue.message}" for issue in aggregate.issues)
+            "Contact aggregate publication failed. "
+            + (detail or "The required CSV exporter returned a failed result.")
         )
     _write_csv(
         directory / "protein_contact_edges.csv", PROTEIN_CONTACT_EDGE_COLUMNS, edge_rows
@@ -1011,7 +1110,7 @@ def execute_contacts(
     execution.artifacts.append(
         ("protein_contact_edges", directory / "protein_contact_edges.csv", None)
     )
-    if ledger is None and retain:
+    if not require_complete and retain:
         retain_rows()
     atomic_json(directory / "edge_semantics.json", build_edge_semantics_manifest())
     execution.artifacts.append(
@@ -1205,7 +1304,7 @@ def prepare_sampling(
     execution.source_frame_count = len(runtime.trajectory)
     execution.exact_times_ps = getattr(runtime, "exact_times_ps", None)
     sampling = None
-    if system.derived_input:
+    if system.derived_input or system.reconstruction:
         ledger = execution.values.get("frame_evidence")
         if ledger is None:
             raise ValueError(
@@ -1348,6 +1447,19 @@ def execute_rg(
         sampling = PreprocessingFrameSamplingOptions(
             frames.start, frames.stop, frames.stride, frames.max_frames
         )
+    frame_observer: Callable[[Any], None] | None = (
+        source.observed if source is not None else None
+    )
+    if (
+        isinstance(execution.system.namd_authority, NativeAuthority)
+        and not execution.observed_frames
+    ):
+        # Keep each actual native frame/time even if a later read or write fails.
+        def observe_native_rg(row: Any) -> None:
+            index = indexes[row.frame_index] if indexes is not None else row.frame_index
+            execution.observed_frames.append((index, row.time_ps))
+
+        frame_observer = observe_native_rg
     error: BaseException | None = None
     try:
         result = compute_condition_rg(
@@ -1356,7 +1468,7 @@ def execute_rg(
             frame_sampling=sampling,
             resolved_frames=source,
             resolved_time_available=execution.system.verified_segments,
-            frame_result_observer=source.observed if source is not None else None,
+            frame_result_observer=frame_observer,
         )
     except (Exception, KeyboardInterrupt) as exc:
         if source is None:
@@ -2691,7 +2803,9 @@ def atomic_sample_ordinals(
 def _atomic_samples(execution: InputExecution, runtime: Any) -> tuple[Any, ...]:
     from mania.preprocessing.trajectory_rmsf_io import Sample
 
-    if execution.system.derived_input and execution.system.physical_time is None:
+    if (
+        execution.system.derived_input or execution.system.reconstruction
+    ) and execution.system.physical_time is None:
         from mania.preprocessing.frame_evidence import resolve_frame_indexes
 
         indexes = execution.values.get("selected_indexes")
@@ -2958,7 +3072,7 @@ def resolve_atomic_method(
             (options.atom_selection, evaluation_keys),
         ):
             check_default_rmsf_ca(runtime, execution.system, selection, keys)
-        if not execution.system.frame_only:
+        if not (execution.system.frame_only or execution.system.reconstruction):
             runtime.trajectory[observed[0].runtime_frame_index]
             try:
                 fit_coordinates(fit.positions, len(fit_keys))
@@ -3030,7 +3144,7 @@ def resolve_atomic_method(
             radii_for(tuple(a.element for a in target_keys))
             if environment is not None:
                 radii_for(tuple(a.element for a in environment_keys))
-            if not execution.system.frame_only:
+            if not (execution.system.frame_only or execution.system.reconstruction):
                 from mania.preprocessing.trajectory_sasa import validate_centers
 
                 runtime.trajectory[observed[0].runtime_frame_index]

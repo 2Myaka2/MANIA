@@ -11,6 +11,7 @@ from mania.preprocessing.molecular_partner_catalog_io import (
     PreprocessingMolecularPartnerCatalog,
 )
 from mania.preprocessing.molecular_partner_entities import (
+    MolecularPartnerCatalog,
     MolecularPartnerTopology,
     SourceTopologyBond,
     SourceTopologyResidue,
@@ -250,11 +251,9 @@ def authoritative_is_hydrogen(atom: Any, *, runtime: Any = None) -> bool:
     return bool(evidence[0])
 
 
-def execute_specialized_contact_condition(
-    runtime: Any,
-    binding: PreprocessingConditionTemporalExecution,
-    metadata: MolecularPartnerMetadata,
-) -> PreprocessingSpecializedContactConditionResult:
+def _partner_catalog(
+    runtime: Any, metadata: MolecularPartnerMetadata
+) -> tuple[MolecularPartnerTopology, tuple[int, ...], MolecularPartnerCatalog]:
     topology, protein = adapt_molecular_partner_topology(runtime)
     try:
         catalog = identify_molecular_partners(
@@ -267,19 +266,35 @@ def execute_specialized_contact_condition(
         raise MolecularPartnerIdentificationExecutionError(
             "Molecular partner evidence is inconsistent."
         ) from None
+    return topology, protein, catalog
+
+
+def _partner_atoms(
+    topology: MolecularPartnerTopology,
+    protein: tuple[int, ...],
+    catalog: MolecularPartnerCatalog,
+) -> set[int]:
+    required = {
+        a
+        for r in topology.residues
+        if r.residue_index in protein
+        for a in r.atom_indexes
+    }
+    required.update(a for p in catalog.partners for a in p.component_atom_indexes)
+    return required
+
+
+def execute_specialized_contact_condition(
+    runtime: Any,
+    binding: PreprocessingConditionTemporalExecution,
+    metadata: MolecularPartnerMetadata,
+) -> PreprocessingSpecializedContactConditionResult:
+    topology, protein, catalog = _partner_catalog(runtime, metadata)
     lipids: list[ProteinLipidContactFrameResult] = []
     glycans: list[ProteinGlycanContactFrameResult] = []
     if catalog.partner_count:
         try:
-            required = {
-                a
-                for r in topology.residues
-                if r.residue_index in protein
-                for a in r.atom_indexes
-            }
-            required.update(
-                a for p in catalog.partners for a in p.component_atom_indexes
-            )
+            required = _partner_atoms(topology, protein, catalog)
             atoms = {
                 _index(a.index): a
                 for r in runtime.residues

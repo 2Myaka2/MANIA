@@ -12,6 +12,7 @@ ARTIFACT_INVENTORY_FILENAME = "artifact_inventory.json"
 ArtifactDirection = Literal["input", "output"]
 ArtifactChecksumMode = Literal["none", "sha256"]
 FRAME_EVIDENCE_ROLE = "frame_evidence"
+REQUIRED_DIGEST_ROLES = frozenset({FRAME_EVIDENCE_ROLE, "local_observations"})
 
 
 def _require_text(value: object, name: str) -> None:
@@ -124,10 +125,10 @@ class ArtifactInventory:
                 raise ValueError("artifact paths must be unique")
             if entry.path == self.inventory_path or entry.role == "artifact_inventory":
                 raise ValueError("inventory must not contain itself as an artifact")
-            if entry.role == FRAME_EVIDENCE_ROLE and entry.direction != "output":
+            if entry.role in REQUIRED_DIGEST_ROLES and entry.direction != "output":
                 raise ValueError("Frame evidence must be an owned output")
             digest_required = (
-                self.checksum_mode == "sha256" or entry.role == FRAME_EVIDENCE_ROLE
+                self.checksum_mode == "sha256" or entry.role in REQUIRED_DIGEST_ROLES
             )
             if digest_required != (entry.sha256 is not None):
                 raise ValueError("artifact checksums must match checksum_mode")

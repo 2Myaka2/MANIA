@@ -132,6 +132,14 @@ class NAMDAuthority(RunModel):
     time_path: LocalPath
 
 
+class NativeAuthority(NAMDAuthority):
+    kind: Literal["native_3_0_3"]
+    bindings_path: LocalPath
+    bindings_sha256: Digest
+    source_directory: Text
+    parameter_directory: Text
+
+
 class FrameOnlyTime(RunModel):
     kind: Literal["frame_only"]
     declaration: Text
@@ -368,7 +376,58 @@ class Methods(RunModel):
     profile_outputs: Method | None = None
 
 
+class Reconstruction(RunModel):
+    kind: Literal["conditional_reconstruction"]
+    request: LocalPath
+    record: LocalPath
+    candidate: Text
+    representation: Literal["raw_xyz"]
+    decision: Text
+    reviewer: Text
+    accepts_uncertain_order: Literal[True]
+    sources_sha256: Digest
+    domain_sha256: Digest
+    attachments_sha256: Digest
+    diagnostic_sha256: Digest
+    record_sha256: Digest
+    map_sha256: Digest
+    topology_sha256: Digest
+    profile_sha256: Digest
+    available_frames: PositiveInt
+    hypothesis_sha256: Digest
+
+    @model_validator(mode="before")
+    @classmethod
+    def _explicit(cls, data: object) -> object:
+        if isinstance(data, dict) and data.get("accepts_uncertain_order") is not True:
+            raise ValueError("Explicit acknowledgement of uncertain order required")
+        return data
+
+
+class ReconstructionReviewFile(RunModel):
+    path: LocalPath
+    size_bytes: PositiveInt
+    sha256: Digest
+
+
+class ReviewedReconstruction(Reconstruction):
+    review: ReconstructionReviewFile
+
+
+CONDITIONAL_CONFIGS = ("mania.run_config.v4", "mania.run_config.v6")
+
+
+class ExternalPreparation(RunModel):
+    kind: Literal["prepared_segments"]
+    raw_subset: LocalPath
+    parent_elements: LocalPath
+    operations: LocalPath
+    operations_sha256: Digest
+
+
 class System(RunModel):
+    reconstruction: ReviewedReconstruction | Reconstruction | None = None
+    preparation: ExternalPreparation | None = None
     id: Text
     trajectory_id: Text
     replica_id: Text
@@ -387,7 +446,7 @@ class System(RunModel):
     mapping_path: LocalPath | None = None
     annotations_path: LocalPath | None = None
     partners_path: LocalPath | None = None
-    namd_authority: NAMDAuthority | None = None
+    namd_authority: NativeAuthority | NAMDAuthority | None = None
     namd_input: NAMDDerivedInput | None = None
     input_binding_path: LocalPath | None = None
     fasta_path: LocalPath | None = None
@@ -395,6 +454,48 @@ class System(RunModel):
 
     @model_validator(mode="after")
     def _requests(self) -> Self:
+        for name in ("reconstruction", "preparation"):
+            if name in self.model_fields_set and getattr(self, name) is None:
+                raise ValueError("Explicit NAMD input evidence required")
+        if self.reconstruction:
+            allowed = {
+                "engine",
+                "topology",
+                "trajectories",
+                "pbc",
+                "frames",
+                "reconstruction",
+                "id",
+                "trajectory_id",
+                "replica_id",
+                "condition",
+                "reference",
+                "mapping_path",
+                "annotations_path",
+            }
+            if (
+                self.model_fields_set - allowed
+                or self.engine != "namd"
+                or "frames" not in self.model_fields_set
+                or self.pbc.mode != "unverified"
+                or self.topology.suffix.lower() != ".psf"
+                or len(self.trajectories) != 1
+                or self.trajectories[0].suffix.lower() != ".dcd"
+            ):
+                raise ValueError(
+                    "Conditional input requires one PSF, one DCD, explicit local "
+                    "frames and unverified PBC without other authorities"
+                )
+        if self.preparation and (
+            self.input_binding_path is not None
+            or not self.verified_segments
+            or self.pbc.mode != "unverified"
+            or self.preparation.raw_subset.suffix.lower() != ".dcd"
+        ):
+            raise ValueError(
+                "External preparation requires verified segments, a raw "
+                "subset DCD and independent unverified PBC"
+            )
         if "namd_input" in self.model_fields_set:
             if self.namd_input is None or self.engine != "namd":
                 raise ValueError("namd_input requires an explicit derived NAMD policy")
@@ -428,6 +529,9 @@ class System(RunModel):
     @model_serializer(mode="wrap")
     def _wire_input(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
         payload = cast(dict[str, object], handler(self))
+        for name in ("preparation", "reconstruction"):
+            if getattr(self, name) is None:
+                payload.pop(name, None)
         if self.namd_input is None:
             payload.pop("namd_input", None)
         return payload
@@ -514,7 +618,14 @@ class RunConfig(RunModel):
     """Strict public config; no execution or implicit scientific activation."""
 
     _config_path: Path | None = PrivateAttr(default=None)
-    schema_version: Literal["mania.run_config.v1", "mania.run_config.v2"]
+    schema_version: Literal[
+        "mania.run_config.v1",
+        "mania.run_config.v2",
+        "mania.run_config.v3",
+        "mania.run_config.v4",
+        "mania.run_config.v5",
+        "mania.run_config.v6",
+    ]
     project: Text
     mode: Literal["basic", "custom", "full", "exploratory"] = "basic"
     systems: Annotated[
@@ -537,7 +648,14 @@ class RunConfig(RunModel):
         if not isinstance(value, dict):
             return value
         schema = value.get("schema_version")
-        if schema not in ("mania.run_config.v1", "mania.run_config.v2"):
+        if schema not in (
+            "mania.run_config.v1",
+            "mania.run_config.v2",
+            "mania.run_config.v3",
+            "mania.run_config.v4",
+            "mania.run_config.v5",
+            "mania.run_config.v6",
+        ):
             raise ValueError(
                 "An explicit supported run configuration schema is required"
             )
@@ -563,6 +681,54 @@ class RunConfig(RunModel):
 
     @model_validator(mode="after")
     def _identities(self) -> Self:
+        conditional = any(s.reconstruction for s in self.systems)
+        prepared = any(s.preparation for s in self.systems)
+        if conditional != (self.schema_version in CONDITIONAL_CONFIGS) or prepared != (
+            self.schema_version == "mania.run_config.v5"
+        ):
+            raise ValueError(
+                "Reconstruction requires v4 or v6 and prepared segments require v5"
+            )
+        reviewed = any(
+            isinstance(s.reconstruction, ReviewedReconstruction) for s in self.systems
+        )
+        if reviewed != (self.schema_version == "mania.run_config.v6"):
+            raise ValueError("Conditional review binding requires run configuration v6")
+        if conditional or prepared:
+            if (
+                len(self.systems) != 1
+                or self.mode != "exploratory"
+                or self.extensions
+                or self.replica_groups
+                or self.comparisons
+            ):
+                raise ValueError(
+                    "One independent Exploratory input required without "
+                    "grouped or privileged outputs"
+                )
+        if conditional and (
+            "methods" not in self.model_fields_set or not self.output.retain_perframe
+        ):
+            raise ValueError(
+                "Reconstruction requires explicit methods and per-frame retention"
+            )
+        native = [
+            s for s in self.systems if isinstance(s.namd_authority, NativeAuthority)
+        ]
+        if bool(native) != (self.schema_version == "mania.run_config.v3"):
+            raise ValueError("native_3_0_3 authority requires mania.run_config.v3")
+        if native and (
+            len(self.systems) != 1
+            or self.mode != "exploratory"
+            or native[0].pbc.mode != "unverified"
+            or self.extensions
+            or self.replica_groups
+            or self.comparisons
+        ):
+            raise ValueError(
+                "Native preparation requires one independent "
+                "Exploratory system with unverified PBC"
+            )
         identities = {(s.id, s.trajectory_id, s.replica_id) for s in self.systems}
         if len(identities) != len(self.systems):
             raise ValueError("Duplicate composite input identity")
@@ -596,6 +762,7 @@ class RunConfig(RunModel):
                 and coordinates
                 and system.namd_authority is None
                 and not system.derived_input
+                and not system.reconstruction
             ):
                 raise RunPreflightError(
                     "NAMD requires element/time authority and one bound DCD"
@@ -669,7 +836,7 @@ def preset_methods(mode: str) -> dict[str, Method]:
 
 def merge_methods(config: RunConfig, system: System) -> dict[str, Method]:
     """Merge only declared fields over the retained preset."""
-    result = preset_methods(config.mode)
+    result = {} if system.reconstruction else preset_methods(config.mode)
     for options in (config.methods, system.method_overrides):
         if options is None:
             continue

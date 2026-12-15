@@ -1,6 +1,10 @@
 # Configuration reference
 
-Native inputs use **`mania.run_config.v1`**. Both derived NAMD time policies require Exploratory and **`mania.run_config.v2`**. A YAML describes a request;
+[Conditional exports and prepared segments](reconstruction.md) describes the separate Exploratory run configurations v6 and v5. Conditional runs have no method presets.
+
+Historical native inputs use **`mania.run_config.v1`**. Prepared full-system NAMD 3.0.3 uses **`mania.run_config.v3`** with a tagged `namd_authority.kind: native_3_0_3`, three control paths, the bindings digest and explicit local source directories. [Generate a native request](namd-inspection.md#native-preparation)
+
+The two original derived NAMD policies use Exploratory and **`mania.run_config.v2`**. A YAML describes a request;
 scientific source files establish the authority that individual methods need.
 Start from a [copied executable example](quickstart.md#copy), not an imagined
 field or a historical configuration API. Defaults below are the current run
@@ -11,7 +15,7 @@ interface; legacy Python options have separate contracts.
 
 | Field | Required / default | Meaning |
 | --- | --- | --- |
-| `schema_version` | `mania.run_config.v1` or `mania.run_config.v2` | Versioned closed schema |
+| `schema_version` | `mania.run_config.v1`, `mania.run_config.v2`, `mania.run_config.v3`, `mania.run_config.v5` or `mania.run_config.v6` | Versioned closed schema |
 | `project` | Required nonempty string | Scientific project identity |
 | `mode` | `basic` | `basic`, `custom`, `full`, `exploratory` |
 | `systems` | Required nonempty ordered list | Input entries and scientific identities |
@@ -33,7 +37,7 @@ composite identities fail. Repeated conditions do not merge inputs or imply
 paired populations. Labels cannot be inferred from directory names.
 
 Optional entries are `frames`, `physical_time`, `reference`, `mapping_path`,
-`annotations_path`, `partners_path`, `namd_authority`, `namd_input` (v2), `input_binding_path`,
+`annotations_path`, `partners_path`, `namd_authority`, `namd_input` (v2, v5), `reconstruction` (v6), `preparation` (v5), `input_binding_path`,
 `fasta_path` and `method_overrides`. Their absence is allowed only when the chosen
 calculation does not need them. A sequence alone supplies no MD observations.
 

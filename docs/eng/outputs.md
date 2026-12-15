@@ -1,5 +1,7 @@
 # Outputs, statuses and read-back
 
+[Conditional exports and prepared segments](reconstruction.md) describes the separate Exploratory run configurations v6 and v5. Conditional runs have no method presets.
+
 Start with `summary.json`, then the plan's `path_identity_map` and artifact roles.
 The hierarchy below is a **layout**, not an assertion that every method ran or
 every directory exists. Generic tutorial roots are independent user directories.
@@ -34,7 +36,7 @@ profile outputs currently use `profiles/p0001`, not a generic `profiles/napi2b` 
 | File | Read it for |
 | --- | --- |
 | `effective_config.yaml` | Bound paths and effective output/configuration settings, including necessary retention; method defaults are also resolved in the plan's method records |
-| `run_plan.json` | Native v1, frame-only v2 or verified-segment v3. Input identities, path mapping, method prerequisites/options/statuses, selected profiles, expected roles and unverified conditions |
+| `run_plan.json` | Native v1, frame-only v2, verified segments v3, prepared native v4, conditional v5 and prepared segments v6. Records input identities, path mappings, method prerequisites, options and statuses, selected profiles, expected roles and unverified conditions. |
 | `summary.json` | Run ID/mode/status, actual `methods`, actual `artifact_references`, path mapping, selected extensions and provenance locations |
 | `run.log` | Controller execution/status record; console progress is a separate presentation |
 | `provenance/run_provenance.json` | Requested/effective source bindings, selections, observed sampling, runtime and completion status |
@@ -147,6 +149,49 @@ that status. Overall `pending_review`, `failed` and `cancelled` preserve availab
 partial outputs. Do not consume an owned partial file as a completed dataset.
 Preflight may fail before output ownership exists; automatic resume is unsupported.
 
+
+<a id="publication"></a>
+### Result publication and replacement
+
+MANIA assembles the run in a private directory beside the destination. The live
+root receives the generation after metadata and pre-commit checks complete.
+An existing empty or owned result directory keeps its mode on replacement.
+MANIA applies that mode to the private staged directory before installation.
+A changed destination identity or mode blocks installation.
+An execution or cancellation failure can publish a readable partial archive at
+a fresh destination when its metadata is valid. An unsuccessful replacement
+preserves the prior generation. Pending QC review keeps its published archive
+and exit code 5.
+
+A backward UTC reading rejects publication. The error records both UTC times,
+the monotonic interval, the attempt ID and the prior run ID when available.
+Exit 4 signals the metadata failure. An interrupted attempt keeps exit 130.
+An existing accepted archive remains readable. A fresh destination is available
+for a subsequent run.
+
+When a rename fails or is interrupted, MANIA checks the directory identities
+and bound run IDs. It restores a verified displaced generation when the new
+generation is still staged and the destination is free. If restoration is
+blocked, the error identifies any verified prior archive at its recovery path.
+If MANIA cannot establish the outcome, it reports uncertainty and retains possible
+recovery files for inspection.
+
+After exit 130, check the reported run ID and path before retrying. An installed
+generation is reported with its stored status and usable root. The CLI emits
+`PRIOR_RESULT_CLEANUP` with the prior ID and location when an interrupted
+installation leaves a verified prior archive or cleanup leaves prior files.
+Ordinary cleanup errors preserve the published run's exit status. Only verified
+owned files are removed.
+
+In Python, a post-installation interruption raises `RunExecutionError` with
+the committed `result`, including `output_root`, the stored summary and any
+`cleanup_warning`. `RunMetadataPublicationError` carries the attempt ID and any
+verified prior or recovery location. Its `unverified_paths` lists locations to
+inspect when publication cannot be established. A failed replacement with a
+structured execution result has `output_root is None` and identifies the existing
+generation in `previous`. Use the reported path with `mania artifacts validate
+--root` and check its summary ID.
+
 <a id="validation"></a>
 ## Read-back, integrity and explicit replay
 
@@ -165,6 +210,12 @@ summary = read_run_summary("/path/to/work/results-basic")
 validated = validate_run_artifacts("/path/to/work/results-basic")
 print(summary.status, validated.artifact_count)
 ```
+
+Retained per-frame contact rows must satisfy the distance interval for their
+recorded type, including in a partial archive. The configured generic cutoff
+applies to `residue_contact`. Typed interactions use their own distance criteria
+and structural backbone observations are separate.
+
 
 An honestly failed root can pass integrity validation: inspect its actual status.
 Integrity does not establish QC PASS, scientific PBC suitability or publication
@@ -289,6 +340,14 @@ These checks establish technical lineage, not PBC/biology/scientific acceptance.
 
 
 ---
+
+Prepared native 3.0.3 results use plan v4 and `mania.run_provenance.v0.6`. Each started input carries its identity and exclusive frame selector or physical-time request. Read the selected population alongside the observed count, first and last file indexes, times and cadence. A cancelled run can observe only part of its request. Spacing comes from verified decimal times. Archive validation checks the configuration, clock, runtime and retained measurements even with optional checksums disabled. The candidate v0.5 passport remains readable in its original form. A lost selector or superseded source control requires regeneration for current verification. [Native preparation outputs](namd-inspection.md#native-preparation)
+
+For a completed native protein-contact calculation with retained per-frame output, each positive row identifies a file frame, a canonical pair of residue indices and an edge type. Archive validation reconciles these rows with comparable aggregates using their export filters, positive counts, denominators, frequencies and frequency weights. A completed contact-free frame still counts in the denominator. A pair seen in two of three completed frames therefore has frequency 2/3. Per-frame retention is optional.
+
+If contact computation fails on a selected frame, the sampling record still identifies the observed source frames and times. The failed contact stage records the cause. Both full-population tables are withheld. When per-frame output is requested, positive rows from successfully measured frames remain available. A required aggregate write error also fails the stage. A later metadata or Rg failure can leave valid contact tables from a complete measurement. Check the stage status and the roles listed in the archive before interpreting them.
+
+Native contact distances and standard deviations must be finite and nonnegative. Zero is valid. An empty optional distance field represents a missing value.
 
 [Guide home](README.md) · [Русский](../rus/outputs.md)
 
