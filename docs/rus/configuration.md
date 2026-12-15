@@ -15,7 +15,7 @@
 
 | Поле | Обязательность / default | Значение |
 | --- | --- | --- |
-| `schema_version` | `mania.run_config.v1`, `mania.run_config.v2`, `mania.run_config.v3`, `mania.run_config.v5` или `mania.run_config.v6` | Версионированная закрытая схема |
+| `schema_version` | Обязательно. Одно из значений `mania.run_config.v1`, `mania.run_config.v2`, `mania.run_config.v3`, `mania.run_config.v4` (историческая версия), `mania.run_config.v5` или `mania.run_config.v6` | Версионированная закрытая схема. Для запуска по исторической конфигурации v4 требуются [новая проверка и подтверждение v6](reconstruction.md). |
 | `project` | Обязательная непустая строка | Научная идентичность проекта |
 | `mode` | `basic` | `basic`, `custom`, `full`, `exploratory` |
 | `systems` | Обязательный непустой упорядоченный список | Входные записи и научные идентичности |

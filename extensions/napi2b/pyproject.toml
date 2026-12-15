@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = ["mania-wania==0.2.0"]
 
 [project.entry-points."mania.extensions"]
-napi2b = "mania_napi2b.profile:get_extension"
+napi2b = "mania_napi2b.adapter:get_extension"
 
 [tool.setuptools]
 include-package-data = false

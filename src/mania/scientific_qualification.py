@@ -503,6 +503,31 @@ def planned_producer(
     artifact = declared[0]
     if artifact.producer_method == "controller":
         return None
+    if artifact.producer_method == "profile_outputs":
+        identities = [
+            m.identity
+            for m in plan.methods
+            if m.method_id == "profile_outputs" and m.status == "planned"
+        ]
+        if (
+            len(identities) != 1
+            or not isinstance(identities[0], str)
+            or not artifact.path.startswith("profiles/p0001/")
+        ):
+            raise ValueError("Expected a unique planned profile producer")
+        identity = identities[0]
+        selected = [s for s in plan.selected_extensions if s.profile == identity]
+        configured = [
+            c for c in plan.effective_parameters.extensions if c.profile == identity
+        ]
+        if (
+            len(selected) != 1
+            or len(configured) != 1
+            or selected[0].id != configured[0].id
+            or "==" + selected[0].version != configured[0].version
+        ):
+            raise ValueError("Profile producer differs from the selected extension")
+        return "profile_outputs", identity
     for p in plan.path_identity_map:
         if artifact.path.startswith(p.directory + "/"):
             return artifact.producer_method, p.input_identity
@@ -516,8 +541,6 @@ def planned_producer(
                 and artifact.producer_method == method
             ):
                 return method, definition.id
-    if artifact.producer_method == "profile_outputs":
-        return "profile_outputs", "napi2b.dataset.v1"
     raise ValueError("Plan artifact has no exact producer identity")
 
 

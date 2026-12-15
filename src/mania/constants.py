@@ -147,8 +147,8 @@ CONTACTS_PERFRAME_COLUMNS = (
 COMPARISON_COLUMNS = (
     "resid_or_edge_id",
     "metric",
-    "normal_value",
-    "tumor_value",
+    "value_a",
+    "value_b",
     "delta",
     "statistic",
     "p_value",

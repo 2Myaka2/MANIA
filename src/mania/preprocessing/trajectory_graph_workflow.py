@@ -1964,7 +1964,7 @@ def build_preprocessing_graph_workflow_plan(
 def check_preprocessing_graph_workflow_manifest_readiness(
     manifest_path: str | Path,
     *,
-    expected_condition_names: Iterable[str] | None = ("normal", "tumor"),
+    expected_condition_names: Iterable[str] | None = None,
 ) -> PreprocessingGraphWorkflowManifestReadinessResult:
     """Check local manifest readiness without loading runtime objects."""
     normalized_manifest_path = Path(manifest_path)
@@ -2081,7 +2081,7 @@ def check_preprocessing_graph_workflow_manifest_readiness(
 def load_preprocessing_graph_workflow_condition_runtimes(
     manifest_path: str | Path,
     *,
-    expected_condition_names: Iterable[str] | None = ("normal", "tumor"),
+    expected_condition_names: Iterable[str] | None = None,
 ) -> PreprocessingGraphWorkflowRuntimeLoadingResult:
     """Load manifest condition runtimes after Stage 15.2 readiness passes."""
     normalized_manifest_path = Path(manifest_path)
@@ -2138,7 +2138,7 @@ def load_preprocessing_graph_workflow_condition_runtimes(
 
     condition_names, issues = _runtime_loading_metadata_issues(
         runtime_load_result,
-        expected_names,
+        expected_names if expected_names is not None else readiness.condition_names,
     )
 
     return PreprocessingGraphWorkflowRuntimeLoadingResult(

@@ -40,16 +40,3 @@ def _read_model(path: str | Path, model: type[_Model]) -> _Model:
 
 def read_protein_reference(path: str | Path) -> ProteinReference:
     return _read_model(path, ProteinReference)
-
-
-def __getattr__(name: str) -> object:
-    if name in (
-        "CanonicalReferenceReadError",
-        "load_default_napi2b_canonical_reference",
-        "read_canonical_reference",
-    ):
-        raise ImportError(
-            "Fixed NaPi2b API moved to mania_napi2b.canonical_reference_io; "
-            "install mania-napi2b and explicitly select a profile."
-        )
-    raise AttributeError(name)

@@ -71,6 +71,9 @@ approval**. Contact subprogress advances only for real `frame_done` events;
 unknown totals show counts without a frame percentage. Separate input identities
 retain separate counters even when condition labels repeat.
 
+Methods can finish while their files are still in staging. The output root
+shows the new result only after [publication](outputs.md#publication).
+
 A terminal updates progress in place; redirected streams use sparse plain lines
 without ANSI colors. The final stdout summary reports elapsed wall time, actual
 method states, observed source frames when available, artifact count and output

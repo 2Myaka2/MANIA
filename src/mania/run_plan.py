@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Iterator
-from importlib import metadata
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
@@ -21,12 +19,18 @@ from pydantic import (
 )
 
 from mania.canonical_reference import InputIdentity
-from mania.extensions import ExtensionError, load_selected_extension
+from mania.extensions import (
+    EXTENSION_API_VERSION,
+    ExtensionError,
+    OutputHooks,
+    ResolvedExtension,
+    output_provider,
+    resolve_extensions,
+)
 from mania.method_status import MethodID, MethodStatus, unknown_rg
 from mania.output_paths import (
     identity_paths,
     protected_product_roots,
-    require_input_file,
     require_input_files,
     validate_output_root,
 )
@@ -39,6 +43,8 @@ from mania.run_config import (
     Clustering,
     Contacts,
     Digest,
+    ExtensionName,
+    ExtensionVersion,
     Method,
     Methods,
     RunConfig,
@@ -64,25 +70,22 @@ class PathIdentity(RunModel):
 
 
 class SelectedExtension(RunModel):
-    id: Literal["napi2b"]
-    distribution: Literal["mania-napi2b"]
-    version: Literal["0.2.0a1", "0.2.0a2", "0.2.0a3", "0.2.0"]
-    profile: Literal["napi2b.legacy.v1", "napi2b.dataset.v1"]
+    """Portable archive fields. Planning and replay verify the installed inventory."""
+
+    id: ExtensionName
+    distribution: ExtensionName
+    version: ExtensionVersion
+    profile: ExtensionName
     api_version: Literal["mania.extension_api.v1"]
-    resource_digests: dict[str, str]
+    resource_digests: dict[str, Digest]
 
     @field_validator("resource_digests")
     @classmethod
     def _resources(cls, value: dict[str, str]) -> dict[str, str]:
-        import re
+        from mania.input_binding import portable_path
 
-        if set(value) != {
-            "mania_napi2b/data/canonical/slc34a2_o95436_reference.json",
-            "mania_napi2b/data/publication/contact_definition_authority_v1.json",
-        } or any(re.fullmatch(r"[0-9a-f]{64}", v) is None for v in value.values()):
-            raise ValueError(
-                "Selected resources require exact names and SHA256 digests"
-            )
+        for name in value:
+            portable_path(name)
         return value
 
 
@@ -216,6 +219,36 @@ class RunPlan(RunModel):
             if schema == "mania.run_plan.v2" and value.get("frame_only_inputs") is None:
                 raise ValueError("mania.run_plan.v2 requires frame_only_inputs")
         return value
+
+    @model_validator(mode="after")
+    def _extension_bindings(self) -> RunPlan:
+        """Check the ordered selection without importing installed profiles."""
+        requested = tuple(
+            (e.id, e.version, e.profile) for e in self.effective_parameters.extensions
+        )
+        recorded = tuple(
+            (e.id, "==" + e.version, e.profile) for e in self.selected_extensions
+        )
+        if requested != recorded:
+            raise ValueError("Plan extension selection differs from configuration")
+        method = self.effective_parameters.methods.profile_outputs
+        producers = tuple(m for m in self.methods if m.method_id == "profile_outputs")
+        if method is not None and method.enabled:
+            if (
+                len(producers) != 1
+                or producers[0].status != "planned"
+                or not isinstance(producers[0].identity, str)
+                or producers[0].identity
+                not in {e.profile for e in self.selected_extensions}
+            ):
+                raise ValueError(
+                    "Profile output producer differs from the plan selection"
+                )
+        elif producers or any(
+            a.producer_method == "profile_outputs" for a in self.expected_artifacts
+        ):
+            raise ValueError("Plan contains unrequested profile outputs")
+        return self
 
     @model_validator(mode="after")
     def _frame_only_plan(self) -> RunPlan:
@@ -507,7 +540,7 @@ def _group_requirement(name: str) -> str:
 
 
 _PROFILE_REQUIREMENT = (
-    "Profile outputs require selected dataset profile and release_input_manifest_path"
+    "Profile outputs require an explicit provider and release_input_manifest_path"
 )
 
 
@@ -699,40 +732,30 @@ def _input_statuses(config: RunConfig, system: System) -> tuple[MethodStatus, ..
     return tuple(statuses)
 
 
-def _selected(config: RunConfig) -> tuple[SelectedExtension, ...]:
-    selected = []
-    for choice in config.extensions:
-        try:
-            contribution = load_selected_extension(
-                choice.id, choice.version, choice.profile
-            )
-            dist = metadata.distribution(contribution.metadata.distribution)
-            resources = {}
-            for item in dist.files or ():
-                name = str(item)
-                if name.startswith("mania_napi2b/data/") and name.endswith(".json"):
-                    path = require_input_file(Path(str(dist.locate_file(item))))
-                    resources[name] = hashlib.sha256(path.read_bytes()).hexdigest()
-            if set(resources) != {
-                "mania_napi2b/data/canonical/slc34a2_o95436_reference.json",
-                "mania_napi2b/data/publication/contact_definition_authority_v1.json",
-            }:
-                raise ExtensionError(
-                    "Selected profile resource inventory is incomplete or unexpected"
-                )
-            selected.append(
-                SelectedExtension(
-                    id=choice.id,
-                    distribution=cast(Any, contribution.metadata.distribution),
-                    version=cast(Any, contribution.metadata.version),
-                    profile=choice.profile,
-                    api_version=cast(Any, contribution.metadata.api_version),
-                    resource_digests=resources,
-                )
-            )
-        except (ExtensionError, metadata.PackageNotFoundError) as exc:
-            raise RunPreflightError(str(exc)) from exc
-    return tuple(selected)
+def selected_extension_records(
+    extensions: tuple[ResolvedExtension, ...],
+) -> tuple[SelectedExtension, ...]:
+    return tuple(
+        SelectedExtension(
+            id=extension.choice.id,
+            distribution=extension.contribution.metadata.distribution,
+            version=extension.contribution.metadata.version,
+            profile=extension.choice.profile,
+            api_version=EXTENSION_API_VERSION,
+            resource_digests=dict(extension.resource_digests),
+        )
+        for extension in extensions
+    )
+
+
+def verify_plan_extensions(plan: RunPlan) -> tuple[ResolvedExtension, ...]:
+    """Reopen recorded evidence and retain the contributions it actually attests."""
+    resolved = resolve_extensions(plan.effective_parameters.extensions)
+    if plan.selected_extensions != selected_extension_records(resolved):
+        raise ExtensionError(
+            "Installed extension identity or resources differ from plan"
+        )
+    return resolved
 
 
 def _frame_only_groups(config: RunConfig) -> None:
@@ -830,7 +853,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
     inputs = require_input_files(
         (*inputs, source_config_path) if source_config_path else inputs
     )
-    selected = _selected(config)
+    extensions = resolve_extensions(config.extensions)
     identities = tuple(s.identity(config.project) for s in config.systems)
     mapping = _path_map(identities)
     statuses = tuple(
@@ -922,6 +945,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
     if frame_only:
         nested_paths += validate_authorities(
             config,
+            extensions=extensions,
             bounded_trajectory_paths=tuple(
                 dict.fromkeys(
                     (
@@ -937,7 +961,9 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
         )
     if config.schema_version == "mania.run_config.v6":
         nested_paths += validate_authorities(
-            config, bounded_trajectory_paths=config.systems[0].trajectories
+            config,
+            bounded_trajectory_paths=config.systems[0].trajectories,
+            extensions=extensions,
         )
     validate_output_root(
         config.output.root,
@@ -946,7 +972,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
         protected_roots=(*protected_product_roots(), *field_directories),
     )
     if not frame_only and config.schema_version != "mania.run_config.v6":
-        validate_authorities(config)
+        validate_authorities(config, extensions=extensions)
     groups = []
     for method_id, definitions in (
         ("comparison", config.comparisons),
@@ -973,11 +999,10 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
                 )
             )
     profile = config.methods.profile_outputs
+    profile_outputs = None
     if profile is not None and profile.enabled:
-        choice = next(
-            (x for x in config.extensions if x.profile == "napi2b.dataset.v1"), None
-        )
-        if choice is None or choice.options.release_input_manifest_path is None:
+        choice, profile_outputs = output_provider(extensions)
+        if choice.options.release_input_manifest_path is None:
             raise RunPreflightError(_PROFILE_REQUIREMENT)
         groups.append(
             MethodStatus(
@@ -1015,7 +1040,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
             )
         }
     )
-    expected = _expected_artifacts(effective, mapping, statuses)
+    expected = _expected_artifacts(effective, mapping, statuses, profile_outputs)
     hash_bytes = None
     if config.reproducibility.checksum_mode == "sha256":
         from mania.preprocessing.run_execution import configured_input_files
@@ -1055,7 +1080,7 @@ def _build_run_plan(config: RunConfig) -> RunPlan:
         path_identity_map=mapping,
         methods=statuses,
         effective_parameters=effective,
-        selected_extensions=selected,
+        selected_extensions=selected_extension_records(extensions),
         expected_artifacts=expected,
         unverified_conditions=unverified,
         resource_estimate=ResourceEstimate(hash_io_bytes=hash_bytes),
@@ -1160,6 +1185,7 @@ def _expected_artifacts(
     config: RunConfig,
     mapping: tuple[PathIdentity, ...],
     statuses: tuple[MethodStatus, ...],
+    profile_outputs: OutputHooks | None = None,
 ) -> tuple[ExpectedArtifact, ...]:
     from mania.run_provenance import uses_time_aware_provenance
 
@@ -1611,14 +1637,8 @@ def _expected_artifacts(
                             producer_method="rmsd",
                         )
                     )
-    if any(
-        s.method_id == "profile_outputs" and s.status == "planned" for s in statuses
-    ):
-        from mania.preprocessing.run_execution import selected_run_profile
-
-        choice = next(c for c in config.extensions if c.profile == "napi2b.dataset.v1")
-        active = selected_run_profile(choice)
-        for role, path, schema in active.run_artifacts(
+    if profile_outputs is not None:
+        for role, path, schema in profile_outputs.run_artifacts(
             **({"exploratory": True} if config.mode == "exploratory" else {})
         ):
             records.append(

@@ -7,7 +7,7 @@ Use this source build of Core with the approved MDAnalysis extra. `mania inspect
 <a id="native-preparation"></a>
 ## Prepare a full native NAMD 3.0.3 trajectory
 
-Use one original full-system PSF, its initialization PDB, its single original DCD, a literal configuration, the complete NAMD log and the parameter files actually declared by that configuration. Give each independent run its own input, evidence and result directory. This profile covers fresh production starting at step zero with a positive `numsteps`. A final or restart `.coor` is an output. The local topology and trajectory must have the supported .psf and .dcd suffixes. The initialization check compares ordered atom and residue names, residue numbers and insertion codes, and segment identity where the files establish it. PDB chain labels and PSF segment names have distinct meanings. Unresolvable residue numbering or segment identity blocks the order claim. Independent clock evidence remains in the draft. Exports and multi-segment inputs have separate evidence requirements. [Export inspection](#synthetic) · [Segment verification](#verified-segments)
+Use one original full-system PSF, its initialization PDB, its single original DCD, a literal configuration, the complete NAMD log and the parameter files actually declared by that configuration. Give each independent run its own input, evidence and result directory. This profile covers fresh production starting at step zero with a positive `numsteps`. The local topology and trajectory must have the supported .psf and .dcd suffixes. The initialization check compares ordered atom and residue names, residue numbers and insertion codes, and segment identity where the files establish it. PDB chain labels and PSF segment names have distinct meanings. Unresolvable residue numbering or segment identity blocks the order claim. Independent clock evidence remains in the draft. Exports and multi-segment inputs have separate evidence requirements. [Export inspection](#synthetic) · [Segment verification](#verified-segments)
 
 ### Synthetic walkthrough
 
@@ -58,6 +58,19 @@ Name the run directory with `--inputs` and the parameter directory with `--param
 Only declared parameter files contribute `MASS` evidence. The review cites the exact type and source lines. The composition inventory uses MDAnalysis protein, water and nucleic selections, reporting nucleic residues under other. A single-atom residue with reviewed or directly assigned Na or Cl qualifies for the default ion inventory. Specify known topology selections with repeated `--component CATEGORY SELECTION` for `ions`, `lipids`, `carbohydrates` or `other`. Each category includes an exact reusable MDAnalysis residue selection, and the all row counts distinct segments across the full system. Partial, overlapping and unmatched residues are unclassified. Zero assigned lipids or carbohydrates with unclassified residues leaves their presence unresolved. Partner analyses also require the controller's explicit partner metadata, time windows and source identity.
 
 Use one leading slash for an absolute historical path. A root beginning with `//` is ambiguous in a declaration, log record, historical base or relocation override. Equivalent relative spellings such as `direct.prm` and `./direct.prm` can name the same file. Repeated declarations preserve their lines and order. A truncated DCD title alone cannot distinguish full filenames with the same prefix. Reserved log claims about the engine, configuration, input roles, selection or continuation must use the supported syntax. A malformed claim such as `Info:DCD SELECTION protein` blocks the affected proof. Ordinary logs, supported node-zero forms and valid periodic checkpoint output remain usable.
+
+During full preparation, a rejected invocation record is reported by the log
+basename, its one-based line number and a short description of the limitation.
+The rejected text stays in the source log. A parser rejection establishes that
+the selected profile cannot validate the evidence at that location. An explicit
+error marker and missing invocation evidence have separate diagnostics.
+
+For the initialization coordinates role, `.coor` is an unsupported local suffix
+regardless of case. The issue identifies the requested role. The suffix check
+establishes only that this candidate cannot supply the role under this profile.
+File contents and origin remain unverified. Missing, ambiguous and inaccessible
+candidates have their own diagnostics. Discovery lists local candidates and
+requires full preparation to validate the log.
 
 ### Literal and verification limits
 

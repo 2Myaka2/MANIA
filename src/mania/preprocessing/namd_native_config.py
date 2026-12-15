@@ -275,6 +275,9 @@ _TCL_CLAIM = re.compile(
     r"(?:\s*[:=]|[^\w]*Running\b)",
     re.IGNORECASE | re.ASCII,
 )
+_LOG_ERROR_MARKER = re.compile(
+    r"(?i:FATAL\s+ERROR|ERROR:)|\bCharm\+\+[ \t]+fatal[ \t]+error"
+)
 
 
 def invocation(path: Path) -> Invocation:
@@ -397,8 +400,13 @@ def invocation(path: Path) -> Invocation:
                 re.IGNORECASE,
             )
         ):
+            if _LOG_ERROR_MARKER.search(value):
+                raise ValueError(
+                    f"{where}: explicit error marker in invocation evidence"
+                )
             raise ValueError(
-                f"{where}: unsupported or malformed invocation evidence: {value[:160]}"
+                f"{where}: unsupported or malformed invocation evidence "
+                "under the selected profile"
             )
     if not (versions and ended and parameters):
         raise ValueError(

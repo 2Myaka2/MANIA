@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 from pydantic import Field, model_validator
 
 from mania.canonical_reference import InputIdentity, Text, _StrictModel
+from mania.extensions import ResolvedExtension, mapped_ca_provider, output_provider
 from mania.input_binding import FileEvidence, portable_path
 from mania.output_paths import require_input_file, safe_absolute
 from mania.preprocessing.specialized_contact_window_tables_io import (
@@ -19,7 +20,7 @@ from mania.preprocessing.specialized_contact_window_tables_io import (
 )
 from mania.preprocessing.trajectory_rmsd import SourceAtomKey
 from mania.run_config import CONDITIONAL_CONFIGS, Contacts, RunPreflightError, System
-from mania.run_plan import PathIdentity, RunPlan
+from mania.run_plan import PathIdentity, RunPlan, verify_plan_extensions
 from mania.run_summary import (
     ConditionalRunSummary,
     ExploratoryRunSummary,
@@ -173,6 +174,15 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
             raise ArtifactValidationError(
                 "Plan/config/summary identity or extension bindings differ"
             )
+        if tuple(
+            s.identity for s in plan.methods if s.method_id == "profile_outputs"
+        ) != tuple(
+            s.identity for s in summary.methods if s.method_id == "profile_outputs"
+        ):
+            raise ArtifactValidationError(
+                "Archived profile output identity differs from plan"
+            )
+        extensions = verify_plan_extensions(plan)
         conditional = config.schema_version in CONDITIONAL_CONFIGS
         prepared = config.schema_version == "mania.run_config.v5"
         if conditional != isinstance(
@@ -380,9 +390,8 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                     and getattr(method.effective_parameters, "fit_selection", None)
                     == "legacy_mapped_ca"
                 ):
-                    from mania_napi2b.profile import read_rmsd_evidence
-
-                    metadata, _ = read_rmsd_evidence(directory)
+                    adapter = mapped_ca_provider(extensions)
+                    metadata, _ = adapter.read_evidence(directory)
                     old = metadata.dataset_identity
                     if (
                         old.dataset_id,
@@ -461,6 +470,7 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                         provenance,
                         frame_record=frame_record,
                         native_selection=native_selection,
+                        extensions=extensions,
                     )
                 elif method.method_id == "physical_windows":
                     from mania.preprocessing.physical_time_execution_io import (
@@ -543,7 +553,7 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                     options.evidence_manifest_path, policy_path=options.policy_path
                 )
                 if options.policy_path is None:
-                    validate_selected_qc_policy(config.extensions, bundle.policy)
+                    validate_selected_qc_policy(extensions, bundle.policy)
                 expected = next(
                     d for d in bundle.decisions if d.identity == position.input_identity
                 )
@@ -614,14 +624,9 @@ def _validate_run_artifacts(root: str | Path) -> ValidatedRun:
                 )
         for status in summary.methods:
             if status.method_id == "profile_outputs" and status.status == "completed":
-                from mania.preprocessing.run_execution import selected_run_profile
-
-                choice = next(
-                    c for c in config.extensions if c.profile == status.identity
-                )
-                active = selected_run_profile(choice)
                 from mania.scientific_qualification import set_consumer
 
+                choice, active = output_provider(extensions, identity=status.identity)
                 set_consumer("profile_outputs", status.identity)
                 active.run_validator(
                     choice.options.qc_manifest_path,
@@ -2723,12 +2728,6 @@ def _validate_exploratory_bindings(
                     )
         elif requested.effective_parameters != final.effective_parameters:
             raise ArtifactValidationError("Method parameters differ from executed plan")
-    from mania.run_plan import _selected
-
-    if plan.selected_extensions != _selected(config):
-        raise ArtifactValidationError(
-            "Exploratory selected extension/version/resources differ"
-        )
     refs = summary.artifact_references
     marker = next((i for i, a in enumerate(refs) if a.role == "run_provenance"), None)
     if marker is None or tuple(
@@ -2860,6 +2859,7 @@ def _validate_atomic_measurement(
     *,
     frame_record: FrameEvidence | VerifiedFrameEvidence | None = None,
     native_selection: _NativeSampling | None = None,
+    extensions: tuple[ResolvedExtension, ...] = (),
 ) -> None:
     from mania.preprocessing import run_execution as adapters
     from mania.preprocessing.run_execution import InputExecution
@@ -2878,7 +2878,7 @@ def _validate_atomic_measurement(
         preflight_config = config.model_copy()
         if provenance.command[3] != "Python-RunConfig":
             preflight_config._config_path = Path(provenance.command[3])
-        adapters.validate_authorities(preflight_config)
+        adapters.validate_authorities(preflight_config, extensions=extensions)
     requested = next(
         (
             s

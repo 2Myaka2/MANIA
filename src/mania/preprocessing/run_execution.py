@@ -15,6 +15,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from mania.canonical_reference import AuthorityBinding
+from mania.extensions import (
+    ResolvedExtension,
+    mapped_ca_provider,
+    output_provider,
+    policy_provider,
+    resolve_extensions,
+)
 from mania.input_binding import (
     FrameRequest,
     InputBinding,
@@ -68,7 +75,10 @@ class InputExecution:
 
 
 def validate_authorities(
-    config: RunConfig, *, bounded_trajectory_paths: tuple[Path, ...] = ()
+    config: RunConfig,
+    *,
+    bounded_trajectory_paths: tuple[Path, ...] = (),
+    extensions: tuple[ResolvedExtension, ...] | None = None,
 ) -> tuple[Path, ...]:
     """Read closed authorities; defer large coordinate/hash work to execution."""
     from mania.biological_annotations_io import read_system_annotations
@@ -81,6 +91,8 @@ def validate_authorities(
     )
     from mania.run_config import merge_methods
 
+    if extensions is None:
+        extensions = resolve_extensions(config.extensions)
     protected_paths: list[Path] = []
 
     def check_authority(root: Path, authority: AuthorityBinding) -> None:
@@ -187,6 +199,8 @@ def validate_authorities(
                 bundle = read_qc_source_bindings(
                     qc.evidence_manifest_path, policy_path=qc.policy_path, verify=False
                 )
+                if qc.policy_path is None:
+                    policy_provider(extensions)
                 if system.identity(config.project) not in tuple(
                     m.identity for m in bundle.members
                 ):
@@ -200,7 +214,9 @@ def validate_authorities(
                 and rmsd.evaluation_selection == "legacy_mapped_ca"
             )
             if legacy:
-                validate_legacy_prerequisites(config, system, cast(RMSD, rmsd))
+                validate_legacy_prerequisites(
+                    config, system, cast(RMSD, rmsd), extensions=extensions
+                )
             ref = (
                 read_protein_reference(system.reference.reference_path)
                 if system.reference and not legacy
@@ -266,18 +282,14 @@ def validate_authorities(
             config.methods.profile_outputs is not None
             and config.methods.profile_outputs.enabled
         ):
-            choice = next(
-                (c for c in config.extensions if c.profile == "napi2b.dataset.v1"), None
-            )
+            choice, active = output_provider(extensions)
             if (
-                choice is None
-                or choice.options.qc_manifest_path is None
+                choice.options.qc_manifest_path is None
                 or choice.options.release_input_manifest_path is None
             ):
                 raise RunPreflightError(
                     "Selected profile outputs require both explicitly bound manifests"
                 )
-            active = selected_run_profile(choice)
             active.bindings_reader(
                 choice.options.qc_manifest_path,
                 release_path=choice.options.release_input_manifest_path,
@@ -2223,6 +2235,7 @@ def execute_group_method(
     staging: Path,
     *,
     run_id: str | None = None,
+    extensions: tuple[ResolvedExtension, ...] | None = None,
 ) -> list[tuple[str, Path, str | None]]:
     definition: Any
     if status.method_id == "comparison":
@@ -2342,8 +2355,9 @@ def execute_group_method(
     if status.method_id == "profile_outputs":
         from mania.run_config import merge_methods
 
-        choice = next(c for c in config.extensions if c.profile == status.identity)
-        active = selected_run_profile(choice)
+        if extensions is None:
+            extensions = resolve_extensions(config.extensions)
+        choice, active = output_provider(extensions, identity=status.identity)
         qc_requests = tuple(
             (
                 sys.identity(config.project),
@@ -2473,17 +2487,20 @@ def verify_input_checksum_manifest(config: RunConfig, *, execution: bool) -> Non
 
 
 def validate_legacy_prerequisites(
-    config: RunConfig, system: System, options: RMSD
+    config: RunConfig,
+    system: System,
+    options: RMSD,
+    *,
+    extensions: tuple[ResolvedExtension, ...] | None = None,
 ) -> None:
     if system.verified_segments:
         raise RunPreflightError(
             "legacy_mapped_ca cannot establish complete same-topology raw/prepared "
             "correspondence for verified segments. Use ordered generic RMSD selections."
         )
-    if not any(e.profile == "napi2b.legacy.v1" for e in config.extensions):
-        raise RunPreflightError(
-            "legacy_mapped_ca requires explicitly selected napi2b.legacy.v1"
-        )
+    if extensions is None:
+        extensions = resolve_extensions(config.extensions)
+    adapter = mapped_ca_provider(extensions)
     if (
         options.reference is None
         or options.reference.kind != "first_selected"
@@ -2505,11 +2522,8 @@ def validate_legacy_prerequisites(
             "Legacy RMSD requires explicit physical "
             "production/window/variant and externally prepared inputs"
         )
-    from mania_napi2b.canonical_reference_io import read_canonical_reference
-    from mania_napi2b.canonical_residue_mapping_io import read_canonical_residue_mapping
-
-    read_canonical_reference(system.reference.reference_path)
-    read_canonical_residue_mapping(system.mapping_path)
+    adapter.read_reference(system.reference.reference_path)
+    adapter.read_mapping(system.mapping_path)
     binding = InputBinding.model_validate_json(system.input_binding_path.read_bytes())
     files = {f.role: f for f in binding.files}
     if (
@@ -2539,14 +2553,6 @@ def execute_legacy_rmsd(
     directory: Path,
 ) -> None:
     """Selected C04 legacy kernel with proven complete raw/prepared frame lineage."""
-    from mania_napi2b.canonical_residue_mapping_io import read_canonical_residue_mapping
-    from mania_napi2b.profile import (
-        activate_run_profile,
-        bind_file,
-        select_mapped_ca_atoms,
-        write_rmsd_evidence,
-    )
-
     from mania.input_binding import read_input_binding
     from mania.preprocessing.namd_runtime import NAMDControlPaths
     from mania.preprocessing.physical_time_execution import (
@@ -2618,15 +2624,15 @@ def execute_legacy_rmsd(
             raise ValueError("Changed temporal execution")
     elif not write_preprocessing_temporal_execution(temporal, directory).passed:
         raise ValueError("Legacy temporal evidence serialization failed")
-    mapping = read_canonical_residue_mapping(system.mapping_path)
-    active = activate_run_profile("napi2b.legacy.v1")
-    accumulator = active.legacy_rmsd_factory(
+    adapter = mapped_ca_provider(execution.values["selected_extensions"])
+    mapping = adapter.read_mapping(system.mapping_path)
+    accumulator = adapter.accumulator(
         temporal.bindings[0],
         universe=loaded.runtime.runtime_object,
         mapping=mapping,
         source_frame_map=tuple(f.frame_index for f in raw_frames),
     )
-    _, atoms = select_mapped_ca_atoms(
+    _, atoms = adapter.select_atoms(
         loaded.runtime.runtime_object, mapping, system.engine
     )
     observer = accumulator.selected_frame_observer(atoms, loaded.runtime.runtime_object)
@@ -2643,10 +2649,12 @@ def execute_legacy_rmsd(
         "preparation_report": "preparation_evidence",
     }
     source_bindings = {
-        role: bind_file(files[source].verify(root), "input:" + role, files[source].path)
+        role: adapter.bind_file(
+            files[source].verify(root), "input:" + role, files[source].path
+        )
         for role, source in roles.items()
     }
-    result = write_rmsd_evidence(
+    result = adapter.write_evidence(
         accumulator, directory, source_bindings=source_bindings
     )
     execution.values["rmsd"] = result
@@ -2741,30 +2749,12 @@ def result_state(execution: InputExecution, method: str) -> tuple[str, str | Non
     return "completed", None
 
 
-def selected_run_profile(choice: Any) -> Any:
-    """Invoke only compatible explicitly selected extension-owned run adapters."""
-    from mania.extensions import load_selected_extension
-
-    contribution = load_selected_extension(choice.id, choice.version, choice.profile)
-    modules = {
-        factory.__module__ for factory in contribution.reference_factories.values()
-    }
-    if len(modules) != 1:
-        raise RunPreflightError(
-            "Selected extension lacks an unambiguous run contribution"
-        )
-    module_name = next(iter(modules)).rsplit(".", 1)[0] + ".profile"
-    return importlib.import_module(module_name).activate_run_profile(choice.profile)
-
-
-def validate_selected_qc_policy(choices: Any, policy: Any) -> None:
+def validate_selected_qc_policy(
+    extensions: tuple[ResolvedExtension, ...], policy: Any
+) -> None:
     """An optional selected policy must match its explicitly bound source roster."""
-    if len(choices) != 1:
-        raise ValueError(
-            "QC without policy_path requires one explicitly selected profile"
-        )
-    active = selected_run_profile(choices[0])
-    expected = active.policy_factory(
+    factory = policy_provider(extensions)
+    expected = factory(
         required_check_ids=policy.required_check_ids,
         required_evidence_roles=policy.required_evidence_roles,
         review_cohort_keys=policy.review_cohort_keys,

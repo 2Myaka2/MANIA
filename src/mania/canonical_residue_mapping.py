@@ -125,24 +125,3 @@ def require_mapped_source_residue(
                 return record
             raise ValueError("Source residue is explicitly unmapped")
     raise ValueError("No explicit source residue mapping")
-
-
-def __getattr__(name: str) -> object:
-    if name in (
-        "CANONICAL_RESIDUE_MAPPING_KIND",
-        "CANONICAL_RESIDUE_MAPPING_REFERENCE_ID",
-        "CANONICAL_RESIDUE_MAPPING_REFERENCE_SHA256",
-        "CANONICAL_RESIDUE_MAPPING_SCHEMA_VERSION",
-        "CanonicalResidueMappingError",
-        "CanonicalResidueMappingRecord",
-        "CanonicalResidueMappingTable",
-        "canonical_residue_for_mapping",
-        "find_source_residue_mapping",
-        "require_source_residue_mapping",
-        "validate_canonical_residue_mapping_table",
-    ):
-        raise ImportError(
-            "Fixed NaPi2b API moved to mania_napi2b.canonical_residue_mapping; "
-            "install mania-napi2b and explicitly select a profile."
-        )
-    raise AttributeError(name)

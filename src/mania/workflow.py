@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from mania.canonical_reference import InputIdentity
+from mania.extensions import ExtensionError
 from mania.method_status import MethodStatus, RgEffectiveParameters
 from mania.output_paths import (
     PriorResult,
@@ -40,7 +41,7 @@ from mania.run_config import (
     RunConfigError,
     RunPreflightError,
 )
-from mania.run_plan import RunPlan
+from mania.run_plan import RunPlan, verify_plan_extensions
 from mania.run_plan import build_run_plan as build_run_plan
 from mania.run_summary import (
     ArtifactReference,
@@ -433,6 +434,10 @@ def _run(
     plan = build_run_plan(_with_sasa_frame_stride(config))
     adapters.validate_execution_dependencies(plan)
     config = plan.effective_parameters
+    try:
+        extensions = verify_plan_extensions(plan)
+    except ExtensionError as exc:
+        raise RunPreflightError(str(exc)) from exc
     native_guard = None
     if plan.native_preparation is not None:
         from mania.preprocessing.namd_native_control import NativeSourceGuard
@@ -629,7 +634,7 @@ def _run(
                 )
                 execution.values["mode"] = config.mode
                 execution.values["project"] = config.project
-                execution.values["selected_extensions"] = config.extensions
+                execution.values["selected_extensions"] = extensions
                 execution.values["execution_condition"] = (
                     system.condition
                     if system.condition is not None
@@ -1025,7 +1030,12 @@ def _run(
                 notify({"stage": status.method_id, "identity": status.identity})
                 set_consumer(status.method_id, status.identity)
                 paths = adapters.execute_group_method(
-                    config, status, inputs, staging, run_id=run_id
+                    config,
+                    status,
+                    inputs,
+                    staging,
+                    run_id=run_id,
+                    extensions=extensions,
                 )
                 for role, path, schema in paths:
                     publish(role, path, schema, identity=status.identity)

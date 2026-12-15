@@ -147,24 +147,3 @@ class SystemAnnotations(_StrictModel):
         ):
             return None
         return tuple(row.annotation_id for row in relevant if row.value is not False)
-
-
-def __getattr__(name: str) -> object:
-    if name in (
-        "BiologicalAnnotationError",
-        "CanonicalResidueBiologicalAnnotation",
-        "CanonicalVariantSiteAnnotation",
-        "DatasetSystemBiologicalAnnotations",
-        "GlycosylationSiteAnnotation",
-        "NAPI2B_ECD_END",
-        "NAPI2B_ECD_START",
-        "NAPI2B_MX35_END",
-        "NAPI2B_MX35_START",
-        "is_napi2b_ecd_residue",
-        "is_napi2b_mx35_residue",
-    ):
-        raise ImportError(
-            "Fixed NaPi2b API moved to mania_napi2b.biological_annotations; "
-            "install mania-napi2b and explicitly select a profile."
-        )
-    raise AttributeError(name)

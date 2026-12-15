@@ -15,7 +15,7 @@ interface; legacy Python options have separate contracts.
 
 | Field | Required / default | Meaning |
 | --- | --- | --- |
-| `schema_version` | `mania.run_config.v1`, `mania.run_config.v2`, `mania.run_config.v3`, `mania.run_config.v5` or `mania.run_config.v6` | Versioned closed schema |
+| `schema_version` | Required. One of `mania.run_config.v1`, `mania.run_config.v2`, `mania.run_config.v3`, `mania.run_config.v4` (historical), `mania.run_config.v5` or `mania.run_config.v6` | Versioned closed schema. Historical v4 configurations need a [fresh review and v6 acknowledgement](reconstruction.md) before execution. |
 | `project` | Required nonempty string | Scientific project identity |
 | `mode` | `basic` | `basic`, `custom`, `full`, `exploratory` |
 | `systems` | Required nonempty ordered list | Input entries and scientific identities |

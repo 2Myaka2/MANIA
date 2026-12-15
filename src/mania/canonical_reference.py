@@ -194,27 +194,3 @@ class ProteinReference(_StrictModel):
             ):
                 return row
         raise ValueError("Residue is outside the supplied reference roster")
-
-
-def __getattr__(name: str) -> object:
-    if name in (
-        "CanonicalProteinReference",
-        "CanonicalResidueReference",
-        "NAPI2B_CANONICAL_ISOFORM_ID",
-        "NAPI2B_CANONICAL_REFERENCE_KIND",
-        "NAPI2B_CANONICAL_REFERENCE_SCHEMA_VERSION",
-        "NAPI2B_CANONICAL_SEQUENCE_LENGTH",
-        "NAPI2B_CANONICAL_SEQUENCE_SHA256",
-        "NAPI2B_GENE_SYMBOL",
-        "NAPI2B_UNIPROT_ACCESSION",
-        "NAPI2B_UNIPROT_ENTRY_NAME",
-        "NAPI2B_UNIPROT_SEQUENCE_MD5",
-        "NAPI2B_UNIPROT_SEQUENCE_VERSION",
-        "_PINNED_FIELDS",
-        "_RESNAMES",
-    ):
-        raise ImportError(
-            "Fixed NaPi2b API moved to mania_napi2b.canonical_reference; "
-            "install mania-napi2b and explicitly select a profile."
-        )
-    raise AttributeError(name)

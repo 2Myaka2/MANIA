@@ -21,6 +21,36 @@ projects for generic scientific results; there is no MANIA-specific WANIA payloa
 command, demo contract or `mania.wania` namespace. The retained notebook CSV/JSON
 converter is supported independently and does not execute `.ipynb` files.
 
+### What Core can assume
+
+The extension owns its profile identifiers, fixed resources, policies and
+implementations. Core parses an explicit ID, an exact version pin and a profile
+ID without importing any extension. A stored plan must repeat that selection in
+order. Planning resolves the selected `mania.extensions` entry point and
+checks the owning distribution's identity, Core and API versions, and profile
+roster. Each extension declares its complete packaged data roster in
+`resource_paths` using portable paths relative to its install location.
+Python modules, typing markers and packaging metadata are outside that roster.
+Core records a SHA-256 digest for every declared file. Full result validation
+reopens the same installed evidence before using a provider's validators.
+An extension can supply operations through `run_factory`. A request for profile
+outputs, mapped Cα RMSD or a profile QC policy needs exactly one selected
+provider of that operation.
+
+Build and reinstall Core and the optional package from the same revision when
+moving to this interface, even when both builds show the same version. Import
+previously moved symbols from the optional package. Importing them by name from
+Core raises `ImportError`. Accessing them as Core module attributes raises
+`AttributeError`.
+
+The graph workflow helpers use the condition roster in the supplied manifest
+for both readiness and runtime loading. Pass `expected_condition_names` to
+enforce a specific roster. The lightweight
+`comparison.csv` header check expects `value_a` and `value_b` by default.
+To validate an older header, pass its complete, independently specified column
+list via `expected_columns` to `validate_csv_artifact_schema`. The static RIN
+writer uses its own header contract.
+
 <a id="activation"></a>
 ## Install separately, select explicitly
 

@@ -40,7 +40,7 @@ include-package-data = false
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["mania", "mania.*"]
-exclude = ["tests", "tests.*", "mania_napi2b", "mania_napi2b.*"]
+exclude = ["tests", "tests.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

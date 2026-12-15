@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from mania.canonical_reference import InputIdentity
+from mania.extensions import EXTENSION_NAME_PATTERN, EXTENSION_VERSION_PATTERN
 from mania.input_binding import WindowRequest
 
 Text = Annotated[str, StringConstraints(min_length=1, pattern=r"^\S(?:.*\S)?$")]
@@ -570,10 +571,20 @@ class ExtensionOptions(RunModel):
     qc_manifest_path: LocalPath | None = None
 
 
+# Parsing a configuration or stored plan must never execute plugin code.
+ExtensionName = Annotated[str, StringConstraints(pattern=f"^{EXTENSION_NAME_PATTERN}$")]
+ExtensionVersion = Annotated[
+    str, StringConstraints(pattern=f"^{EXTENSION_VERSION_PATTERN}$")
+]
+ExtensionPin = Annotated[
+    str, StringConstraints(pattern=f"^=={EXTENSION_VERSION_PATTERN}$")
+]
+
+
 class Extension(RunModel):
-    id: Literal["napi2b"]
-    version: Literal["==0.2.0a1", "==0.2.0a2", "==0.2.0a3", "==0.2.0"]
-    profile: Literal["napi2b.legacy.v1", "napi2b.dataset.v1"]
+    id: ExtensionName
+    version: ExtensionPin
+    profile: ExtensionName
     options: ExtensionOptions = Field(default_factory=ExtensionOptions)
 
 
@@ -734,6 +745,8 @@ class RunConfig(RunModel):
             raise ValueError("Duplicate composite input identity")
         if len({e.id for e in self.extensions}) != len(self.extensions):
             raise ValueError("Duplicate selected extension")
+        if len({e.profile for e in self.extensions}) != len(self.extensions):
+            raise ValueError("Duplicate selected profile identity")
         for groups in (self.comparisons, self.replica_groups):
             if len({g.id for g in groups}) != len(groups):
                 raise ValueError("Duplicate group identity")
@@ -776,12 +789,8 @@ class RunConfig(RunModel):
             ):
                 raise ValueError("Generic QC requires explicit policy_path")
             profile = merged.get("profile_outputs")
-            if (
-                profile is not None
-                and profile.enabled
-                and not any(e.profile == "napi2b.dataset.v1" for e in self.extensions)
-            ):
-                raise ValueError("profile_outputs requires explicit dataset profile")
+            if profile is not None and profile.enabled and not self.extensions:
+                raise ValueError("profile_outputs requires an explicit extension")
         if self.mode in ("custom", "exploratory") and not explicit_enabled:
             raise ValueError(
                 "Custom requires an explicit enabled method"

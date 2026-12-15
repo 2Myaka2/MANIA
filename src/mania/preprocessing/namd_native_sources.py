@@ -381,7 +381,9 @@ def resolve_sources(
                         )
             if d.key == "coordinates" and path.suffix.lower() == ".coor":
                 raise ValueError(
-                    "final/restart coordinates cannot supply the initialization PDB"
+                    "The selected profile does not support this local suffix "
+                    "for the requested role. File contents and origin "
+                    "remain unverified."
                 )
             paths[role] = path
         except (ValueError, OSError) as exc:

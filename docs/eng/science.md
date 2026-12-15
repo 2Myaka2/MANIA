@@ -506,9 +506,13 @@ Implementation: [PCA](../../src/mania/analysis/conformation_pca.py).
 <a id="clustering"></a>
 ## Deterministic clustering
 
-Purpose: group frames with similar fingerprints or explicitly computed PCA
-coordinates. The custom deterministic k-means uses squared Euclidean distances,
-arithmetic centroids and unchanged assignments for convergence. Initialization
+Clustering groups frames by binary contact fingerprints or explicitly computed PCA
+coordinates. The deterministic k-means algorithm uses only the Python standard
+library for its numerical work. The separate PCA projection uses NumPy. The
+clustering API exports `conformation_labels_{condition}.csv`.
+
+K-means uses squared Euclidean distances, arithmetic centroids and unchanged
+assignments for convergence. Initialization
 chooses the lexically first vector (source-frame tie), then farthest-first vectors;
 assignment ties choose the lowest cluster index. No random/scikit-learn replacement
 is used. This does not claim notebook PCA-to-k-means parity or full statistical
