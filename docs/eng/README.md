@@ -1,5 +1,7 @@
 # MANIA user guide
 
+For an existing GROMACS TPR with XTC or coordinate-bearing TRR, follow the pilot through the complete trajectory on one page. [Install, check, run and read results](../../README.md#en-start)
+
 MANIA turns an explicit YAML request into scientific CSV/JSON, method statuses and provenance. Install the chosen source commit with `md` for coordinate analysis. The four basic examples and the two derived NAMD tutorials run in separate workspaces. Package and runtime version **0.2.0** covers several source revisions. [Installation and build identity](quickstart.md#install)
 
 Start with [Quickstart](quickstart.md), then [Modes](modes.md),

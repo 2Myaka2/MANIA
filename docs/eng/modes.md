@@ -1,5 +1,7 @@
 # Choosing a mode
 
+For a GROMACS trajectory, choose the coordinate declaration first, then the measurement and frame range. The root README includes executable network, structural and Full examples. [Method choices for GROMACS](../../README.md#en-methods)
+
 [Conditional exports and prepared segments](reconstruction.md) describes the separate Exploratory run configurations v6 and v5. Conditional runs have no method presets.
 
 A mode selects a request preset, not a level of scientific approval. All modes

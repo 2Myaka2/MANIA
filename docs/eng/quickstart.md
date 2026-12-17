@@ -1,5 +1,7 @@
 # Quickstart: synthetic tutorial and your own trajectory
 
+For your own TPR and XTC or coordinate-bearing TRR, the root README gives a complete five-frame and all-frame workflow. This guide also walks through the bundled synthetic examples. [Analyze a GROMACS trajectory](../../README.md#en-start)
+
 **MANIA 0.2.0.** These Bash/Linux instructions
 use separate source, environment and researcher directories. Technical checks
 cover specific Python 3.11/3.12 numerical environments; they do not promise

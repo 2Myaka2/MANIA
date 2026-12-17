@@ -125,8 +125,10 @@ coverage and the existing time-matching tolerances.
 | `pbc.mode` | Additional fields / meaning |
 | --- | --- |
 | `nonperiodic` | Meaningful `declaration`; no contradictory periodic evidence; no preparation evidence path |
-| `prepared` | `declaration` plus existing `preparation_evidence_path` with source/atom/frame/time bindings and suitability evidence |
+| `prepared` | `declaration`, `pbc.preparation_evidence_path` and sibling `systems[].input_binding_path` for the actual prepared trajectory |
 | `unverified` | Exploratory only; meaningful `declaration`, no preparation evidence path; read coordinates as supplied |
+
+For ordinary GROMACS input the binding ties the exact identity, files and frame selector to the preparation record. Planning checks identity, selector and file sizes. Execution verifies the digests and selected paths. Bind a new all-frame request after a five-frame pilot. [Worked preparation and binding](../../README.md#en-prepared)
 
 No mode performs internal MIC/wrap/unwrap/centering. A flag or box size is not
 scientific proof of suitability. Nonperiodic declarations with a nonzero cell
