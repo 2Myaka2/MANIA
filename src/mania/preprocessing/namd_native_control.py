@@ -157,12 +157,10 @@ class NativeSourceGuard:
         for path, state in self.states.items():
             try:
                 current = _state(path)
-            except OSError as exc:
-                raise OSError(
-                    f"Native source changed or became unavailable: {path}"
-                ) from exc
+            except OSError:
+                raise OSError("Native source changed or became unavailable") from None
             if current != state:
-                raise OSError(f"Native source changed during execution: {path}")
+                raise OSError("Native source changed during execution")
 
 
 def reopen(

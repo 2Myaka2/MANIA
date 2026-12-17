@@ -473,7 +473,7 @@ def _report(
 
 def text_report(report: Readiness) -> str:
     lines = [
-        f"{report.request.system} | {report.status}",
+        f"Native NAMD 3.0.3 | {report.status}",
         f"Native order corroborated: {report.native_order}",
         f"Configured preflight: {report.configured_preflight}; "
         f"dry-run: {report.dry_run}",
@@ -482,11 +482,16 @@ def text_report(report: Readiness) -> str:
     ]
     if report.clock:
         c = report.clock
+        lines.append(f"Initial step origin: {c.initial_step_origin}")
         lines.append(
             f"{c.actual_writes} writes; frames "
             f"0..{c.last_index}; {c.first_ps}..{c.last_ps} ps; "
             f"spacing {c.spacing_ps} ps; duration "
             f"{c.duration_ps} ps; saved span {c.saved_span_ps} ps"
+        )
+    else:
+        lines.append(
+            "Physical clock unresolved. Check the configuration and log issues."
         )
     if report.cells:
         lines.append(
@@ -501,8 +506,9 @@ def text_report(report: Readiness) -> str:
                 f"Review {d.atom_type} "
                 f"({report.chemistry.used_type_counts[d.atom_type]} atoms)"
             )
-            lines.extend(
-                f"  {Path(r.source.path).name}:{r.line}  {r.text}" for r in d.evidence
+        if report.chemistry.drafts:
+            lines.append(
+                "See readiness.json for the exact chemistry sources and citations."
             )
     lines.extend(
         f"{k}: {v.atoms} atoms, {v.residues} residues, {v.segments} segments"

@@ -9,7 +9,7 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from contextlib import ExitStack
@@ -95,19 +95,49 @@ def require_input_files(paths: tuple[Path, ...]) -> tuple[Path, ...]:
     return tuple(inodes.values())
 
 
+# The supported DCD header starts with a Fortran marker for an 84-byte record.
+_DCD_BYTE_ORDER = {b"\x54\x00\x00\x00": "<", b"\x00\x00\x00\x54": ">"}
+
+
+def _dcd_byte_order(marker: bytes) -> str:
+    order = _DCD_BYTE_ORDER.get(marker)
+    if order is None:
+        raise ValueError("Unsupported DCD record layout")
+    return order
+
+
+def _authority_prefix_kind(prefix: bytes) -> Literal["trajectory", "binary"] | None:
+    if prefix[4:8] not in (b"CORD", b"VELD"):
+        return "binary" if b"\x00" in prefix else None
+    marker = prefix[:4]
+    if marker in _DCD_BYTE_ORDER:
+        return "trajectory"
+    # The signature starts with ASCII, so a preceding UTF-8 character must
+    # be complete. Keep text admissible and fail closed on other markers.
+    try:
+        text = marker.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "binary"
+    return None if all(c.isprintable() or c.isspace() for c in text) else "binary"
+
+
 def require_bounded_authority_file(
     path: Path, trajectories: tuple[Path, ...] = ()
 ) -> None:
     """Reject trajectory bytes in a planning authority role before any full read."""
     require_input_files((*trajectories, path))
     with path.open("rb") as stream:
-        prefix = stream.read(8)
+        kind = _authority_prefix_kind(stream.read(8))
     if (
         path in trajectories
         or path.suffix.lower() in {".dcd", ".xtc", ".trr"}
-        or (prefix[4:8] in (b"CORD", b"VELD"))
+        or kind == "trajectory"
     ):
         raise RunPreflightError("A trajectory aliases a bounded scientific authority")
+    if kind == "binary":
+        raise RunPreflightError(
+            "Binary input cannot serve as bounded scientific authority"
+        )
 
 
 def _check_output_location(

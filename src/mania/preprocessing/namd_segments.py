@@ -322,10 +322,15 @@ def _exact_time(step: int, timestep: str) -> str:
 
 
 def _lines(
-    path: Path, limit: int, *, preserve_trailing: bool = False
+    path: Path,
+    limit: int,
+    *,
+    preserve_trailing: bool = False,
+    display_role: str | None = None,
 ) -> Generator[tuple[int, str], None, None]:
+    label = display_role if display_role is not None else str(path)
     if path.stat().st_size > limit:
-        raise ValueError(f"{path}: evidence exceeds the {limit}-byte limit")
+        raise ValueError(f"{label}: evidence exceeds the {limit}-byte limit")
     consumed = 0
     with path.open("rb") as stream:
         for index in range(1, limit + 1):
@@ -335,17 +340,18 @@ def _lines(
             consumed += len(data)
             if len(data) > _MAX_LINE or consumed > limit:
                 raise ValueError(
-                    f"{path}:{index}: evidence line/file exceeds resource bound"
+                    f"{label}:{index}: evidence line/file exceeds resource bound"
                 )
             if b"\0" in data:
                 raise ValueError(
-                    f"{path}:{index}: binary data where text evidence is required"
+                    f"{label}:{index}: binary data where text evidence is required"
                 )
             try:
                 value = data.decode("utf-8").removesuffix("\n").removesuffix("\r")
                 yield index, value.lstrip(" \t") if preserve_trailing else value.strip()
             except UnicodeDecodeError as exc:
-                raise ValueError(f"{path}:{index}: expected UTF-8 evidence") from exc
+                cause = exc if display_role is None else None
+                raise ValueError(f"{label}:{index}: expected UTF-8 evidence") from cause
 
 
 def _expanded(token: str, variables: dict[str, str], context: str) -> str:
@@ -1143,16 +1149,18 @@ def _dcd_header(
     *,
     original_name: str | None = None,
     relocated: bool = False,
+    display_role: str | None = None,
 ) -> tuple[int, int, int, int, float, bytes | None]:
+    label = display_role if display_role is not None else str(path)
     truncated_title = None
     with path.open("rb") as stream:
         raw = stream.read(100)
         if len(raw) != 100 or raw[4:8] != b"CORD":
-            raise ValueError(f"{path}: unsupported DCD header")
+            raise ValueError(f"{label}: unsupported DCD header")
         endian = _dcd_byte_order(raw[:4])
         length, titles = struct.unpack_from(endian + "ii", raw, 92)
         if not 0 <= titles <= 64 or length != 4 + 80 * titles:
-            raise ValueError(f"{path}: DCD title exceeds its header bound")
+            raise ValueError(f"{label}: DCD title exceeds its header bound")
         if original_name is None:
             stream.seek(80 * titles, 1)
         else:
@@ -1170,7 +1178,7 @@ def _dcd_header(
         or declared <= 0
         or declared * 12 * atom_count > path.stat().st_size
     ):
-        raise ValueError(f"{path}: invalid DCD atom or frame count in header")
+        raise ValueError(f"{label}: invalid DCD atom or frame count in header")
     with _open_dcd(path) as reader:
         _dcd_layout(path, reader, atom_count)
         return (

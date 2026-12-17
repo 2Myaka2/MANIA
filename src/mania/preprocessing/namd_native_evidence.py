@@ -52,10 +52,10 @@ from mania.preprocessing.namd_native_sources import (
     BoundSource,
     Decision,
     NativeRequest,
+    _resolve_sources,
     check_log_sources,
     digest,
     metadata_paths,
-    resolve_sources,
 )
 from mania.preprocessing.namd_segments import _checked_title, _dcd_header
 from mania.preprocessing.scientific_runtime import require_mdanalysis
@@ -155,7 +155,7 @@ def _scan(path: Path) -> tuple[Header, Cells]:
         atoms = struct.unpack_from(endian + "i", markers, 8)[0]
         if atoms <= 0:
             raise ValueError("DCD has no atoms")
-    frames, start, stride, last, delta, _ = _dcd_header(path, atoms)
+    frames, start, stride, last, delta, _ = _dcd_header(path, atoms, display_role="DCD")
     invalid: dict[str, str] = {}
     ambiguous = []
     observed = ncell = 0
@@ -164,8 +164,10 @@ def _scan(path: Path) -> tuple[Header, Cells]:
         for index in range(frames):
             try:
                 frame = reader.read()
-            except (OSError, EOFError, ValueError, RuntimeError) as exc:
-                raise ValueError(f"DCD frame {index}: {exc}") from exc
+            except (OSError, EOFError, ValueError, RuntimeError):
+                raise ValueError(
+                    f"DCD frame {index}: unreadable coordinate record"
+                ) from None
             observed += 1
             issues = []
             if not np.isfinite(frame.xyz).all():
@@ -256,7 +258,7 @@ def _pdb(path: Path, psf: _PSF) -> None:
                 expected_resid = int(expected_number)
                 if len(str(expected_resid)) > 4:
                     raise ValueError(
-                        f"coordinates:{line}: PSF residue {atom.residue} exceeds the "
+                        f"coordinates:{line}: PSF residue exceeds the "
                         "supported decimal PDB residue field"
                     )
                 if (
@@ -264,8 +266,8 @@ def _pdb(path: Path, psf: _PSF) -> None:
                     or insertion != atom.residue[len(expected_number) :]
                 ):
                     raise ValueError(
-                        f"coordinates:{line}: PDB residue {number}{insertion} differs "
-                        f"from PSF residue {atom.residue} in initialization order"
+                        f"coordinates:{line}: PDB residue identity differs from "
+                        "PSF in initialization order"
                     )
                 name, resname = row[12:16].strip(), row[17:21].strip()
                 if (name, resname) != (atom.name, atom.residue_name):
@@ -275,8 +277,7 @@ def _pdb(path: Path, psf: _PSF) -> None:
                 segment = row[72:76].strip()
                 if segment and segment != atom.segment:
                     raise ValueError(
-                        f"coordinates:{line}: PDB segment {segment} differs "
-                        f"from PSF segment {atom.segment}"
+                        f"coordinates:{line}: PDB segment differs from PSF"
                     )
                 if (
                     not segment
@@ -504,9 +505,13 @@ def assess(
         try:
             log = invocation(paths["log"])
             original = original_config(log, request.original_config)
-        except (ValueError, OSError) as exc:
+        except ValueError as exc:
             issues.append(str(exc))
-    paths, decls, issues = resolve_sources(request, paths, issues, original)
+        except OSError:
+            issues.append("log: inaccessible source; check permissions and location")
+    paths, decls, issues, config_usable = _resolve_sources(
+        request, paths, issues, original
+    )
     trajectories = (paths["dcdfile"],) if "dcdfile" in paths else ()
     if chemistry_only:
         paths = {role: path for role, path in paths.items() if chemistry_role(role)}
@@ -518,15 +523,16 @@ def assess(
             if chemistry_only:
                 require_bounded_authority_file(path, trajectories)
             identities[path] = source_identity(path)
-        except (ValueError, OSError) as exc:
-            issues.append(f"{path.name}: unreadable or empty source ({exc})")
+        except (ValueError, OSError):
+            pass  # Report the role with the missing identity below.
     for role in tuple(paths):
         if paths[role] not in identities:
             del paths[role]
+            issues.append(
+                f"{role}: unreadable or empty source; check the original file"
+            )
     values = {row.key: row.tokens[0] for row in decls}
-    config_valid = "config" in paths and not any(
-        i.startswith(paths["config"].name + ":") for i in issues
-    )
+    config_valid = "config" in paths and config_usable
     linkage = False
     if log and original:
         launch = invocation_directory(log)
@@ -593,7 +599,13 @@ def assess(
         try:
             _pdb(paths["coordinates"], topology)
             pdb_verified = True
-        except (OSError, ValueError) as exc:
+        except UnicodeError:
+            issues.append("coordinates: initialization PDB requires readable ASCII")
+        except OSError:
+            issues.append(
+                "coordinates: inaccessible initialization PDB; check permissions"
+            )
+        except ValueError as exc:
             issues.append(str(exc))
     if "dcdfile" in paths:
         try:
@@ -685,7 +697,9 @@ def assess(
                             else "native DCD title does not corroborate "
                             "the original filename and writer"
                         )
-        except (OSError, ValueError, RuntimeError, EOFError) as exc:
+        except (OSError, RuntimeError, EOFError):
+            issues.append("dcdfile: unreadable trajectory; check the original file")
+        except ValueError as exc:
             issues.append(f"dcdfile: {exc}")
     param_roles = [
         (f"parameters:{r.line}", r.tokens[0]) for r in decls if r.key == "parameters"

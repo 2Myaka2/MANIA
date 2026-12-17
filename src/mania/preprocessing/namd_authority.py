@@ -16,6 +16,7 @@ from typing import Annotated, Literal, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mania.output_paths import publish_new_evidence, require_input_file, safe_absolute
+from mania.preprocessing.namd_literal import LiteralLine, literal_line
 from mania.run_config import RunPreflightError, _path
 
 Text = Annotated[str, Field(min_length=1)]
@@ -363,15 +364,50 @@ def validate_elements(control: ElementControl, psf: Path) -> dict[str, str]:
     return {key: entry.element for key, entry in entries.items()}
 
 
+class LegacyConfigError(ValueError):
+    def __init__(
+        self, message: str, *, line: int | None = None, explicit_start: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.line = line
+        self.explicit_start = explicit_start
+
+
+class LegacyTerminalCommentError(LegacyConfigError):
+    action = (
+        "Evaluate the original inputs with mania prepare-native when the fresh "
+        "NAMD 3.0.3 evidence is available."
+    )
+
+    def __init__(self, directive: str, line: int) -> None:
+        self.reason = (
+            f"Terminal comment on {directive} at line {line} exceeds native v1."
+        )
+        super().__init__(f"{self.reason} {self.action}", line=line)
+
+
+def _check_legacy_comment(line: LiteralLine, directive: str) -> None:
+    if (
+        line.comment == "terminal"
+        and not line.nonliteral
+        and len(line.statement.split()) > 1
+    ):
+        raise LegacyTerminalCommentError(directive, line.number)
+
+
 def literal_config(path: Path) -> dict[str, str]:
     """A narrow literal config reader, never a Tcl interpreter."""
     keys = {"timestep", "dcdfreq", "firsttimestep", "numsteps", "dcdfile", "structure"}
     result: dict[str, str] = {}
-    for line in path.read_text().splitlines():
-        fields = line.split("#", 1)[0].split()
+    for number, raw in enumerate(path.read_text().splitlines(), 1):
+        line = literal_line(number, raw)
+        # Legacy time authority interprets only the six named fields. The
+        # independent order check also validates the rest of the configuration.
+        fields = line.before_hash.split()
         if not fields:
             continue
-        if fields[0].lower() in {
+        key = fields[0].lower()
+        if key in {
             "run",
             "minimize",
             "source",
@@ -388,31 +424,61 @@ def literal_config(path: Path) -> dict[str, str]:
             "namespace",
             "subst",
         }:
-            raise ValueError("Nonliteral/multiple-run time authority is unsupported")
-        if fields[0].lower() in keys:
-            key = fields[0].lower()
-            if (
-                key in result
-                or len(fields) != 2
-                or any(c in fields[1] for c in "$[];{}")
-            ):
-                raise ValueError(f"Ambiguous config authority: {key}")
+            raise LegacyConfigError(
+                "Nonliteral/multiple-run time authority is unsupported", line=number
+            )
+        if key in keys:
+            if key in result:
+                raise LegacyConfigError(
+                    f"Duplicate config authority: {key}", line=number
+                )
+            literal_fields = line.statement.split()
+            if len(literal_fields) == 1:
+                raise LegacyConfigError(
+                    f"Missing literal config value: {key}", line=number
+                )
+            if len(literal_fields) == 2:
+                _check_legacy_comment(line, key)
+            if len(fields) != 2 or any(c in fields[1] for c in "$[];{}"):
+                raise LegacyConfigError(
+                    f"Ambiguous config authority: {key}", line=number
+                )
             result[key] = fields[1]
-    if set(result) != keys:
-        raise ValueError("Missing literal config authority")
+    missing = keys - result.keys()
+    if missing == {"firsttimestep"}:
+        raise LegacyConfigError(
+            "Missing literal config authority: native v1 requires an explicit "
+            "firsttimestep. Use mania prepare-native with fresh NAMD 3.0.3 inputs.",
+            explicit_start=True,
+        )
+    if missing:
+        raise LegacyConfigError("Missing literal config authority")
     return result
+
+
+def _literal_steps(values: dict[str, str]) -> tuple[int, int, int]:
+    try:
+        return (
+            int(values["dcdfreq"]),
+            int(values["firsttimestep"]),
+            int(values["numsteps"]),
+        )
+    except ValueError:
+        pass
+    raise ValueError("Invalid literal step/count authority")
 
 
 def derive_time(config: Path, log: Path, frame_count: int) -> dict[str, object]:
     values = literal_config(config)
-    timestep = Decimal(values["timestep"])
+    try:
+        timestep = Decimal(values["timestep"])
+    except InvalidOperation:
+        raise ValueError("Invalid literal timestep authority") from None
     if not timestep.is_finite() or timestep <= 0:
-        raise ValueError("Invalid integrator timestep")
-    frequency, start, end = (
-        int(values[key]) for key in ("dcdfreq", "firsttimestep", "numsteps")
-    )
+        raise LegacyConfigError("Invalid integrator timestep")
+    frequency, start, end = _literal_steps(values)
     if frequency <= 0 or start < 0 or end <= start or start % frequency:
-        raise ValueError("Unsupported production bounds/frequency")
+        raise LegacyConfigError("Unsupported production bounds/frequency")
     text = log.read_text()
     for label, expected in (
         ("TIMESTEP", timestep),

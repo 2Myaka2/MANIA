@@ -22,17 +22,28 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple, Self
 import numpy as np
 from pydantic import Field, ValidationError, model_validator
 
-from mania.output_paths import require_input_file, safe_absolute, validate_output_root
+from mania.output_paths import (
+    _dcd_byte_order as _dcd_byte_order,
+)
+from mania.output_paths import (
+    require_input_file,
+    safe_absolute,
+    validate_output_root,
+)
 from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
 from mania.preprocessing.namd_authority import (
     AuthorityModel,
+    LegacyConfigError,
     PositiveInt,
     SourceIdentity,
+    _check_legacy_comment,
+    _literal_steps,
     derive_time,
     literal_config,
     read_control,
     source_identity,
 )
+from mania.preprocessing.namd_literal import literal_line
 from mania.preprocessing.scientific_runtime import PreprocessingOptionalDependencyError
 from mania.run_config import Text, _path
 
@@ -303,12 +314,24 @@ _NATIVE_LITERALS = frozenset(
 )
 
 
-def _dcd_byte_order(marker: bytes) -> str:
-    if marker == struct.pack("<i", 84):
-        return "<"
-    if marker == struct.pack(">i", 84):
-        return ">"
-    raise ValueError("Unsupported DCD record layout")
+def _check_native_statements(config: Path) -> None:
+    # The order proof checks all statements, including ancillary settings that
+    # the legacy clock reader has no authority to interpret.
+    with config.open(encoding="utf-8") as stream:
+        for number, raw in enumerate(stream, 1):
+            line = literal_line(number, raw)
+            statement = line.before_hash
+            if not statement:
+                continue
+            directive = statement.split()[0].lower()
+            if directive in _NATIVE_LITERALS:
+                _check_legacy_comment(line, directive)
+            if directive not in _NATIVE_LITERALS or any(
+                c in statement for c in "$[];{}\\\"'"
+            ):
+                raise LegacyConfigError(
+                    f"Unsupported config directive on line {number}", line=number
+                )
 
 
 def _native_titles_match(path: Path, filename: str) -> bool:
@@ -368,24 +391,13 @@ def check_native_order(
         with _at(role):
             _text_input(paths[role])
     with _at("config"):
-        # Never execute Tcl. A source-order proof cannot ignore arbitrary commands
-        # just because they do not occur in the v1 time parser's authority fields.
-        with config.open(encoding="utf-8") as stream:
-            for number, line in enumerate(stream, 1):
-                statement = line.partition("#")[0].strip()
-                if not statement:
-                    continue
-                if statement.split()[0].lower() not in _NATIVE_LITERALS or any(
-                    ch in statement for ch in "$[];{}\\\"'"
-                ):
-                    raise ValueError(f"Unsupported config directive on line {number}")
+        _check_native_statements(config)
         values = literal_config(config)
         for key, role in (("structure", "parent_psf"), ("dcdfile", "parent_dcd")):
             declared = safe_absolute(config.parent / _path(values[key]))
             if declared != paths[role]:
                 raise ValueError(f"Native {key} does not identify the supplied {role}")
-        frequency = int(values["dcdfreq"])
-        start, end = int(values["firsttimestep"]), int(values["numsteps"])
+        frequency, start, end = _literal_steps(values)
         if frequency <= 0 or end < start or (end - start) // frequency != frame_count:
             raise ValueError(
                 "Native production bounds do not match the parent DCD frame count"

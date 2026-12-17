@@ -11,7 +11,12 @@ from typing import Literal
 
 from pydantic import Field
 
-from mania.output_paths import require_input_file, require_input_files, safe_absolute
+from mania.output_paths import (
+    require_bounded_authority_file,
+    require_input_file,
+    require_input_files,
+    safe_absolute,
+)
 from mania.preprocessing.namd_authority import (
     AuthorityModel,
     Digest,
@@ -24,10 +29,10 @@ from mania.preprocessing.namd_native_config import (
     AmbiguousHistoricalPath,
     Declaration,
     Invocation,
+    _inspect_declarations,
     configuration_cwd,
     decimal_literal,
     historical_path,
-    inspect_declarations,
 )
 from mania.preprocessing.namd_relocation import (
     DirectoryBinding,
@@ -88,25 +93,39 @@ def digest(value: object) -> str:
     ).hexdigest()
 
 
+class _SourceIssue(ValueError):
+    """A bounded diagnostic about a rejected local source candidate."""
+
+
 def directory(value: str) -> Path:
-    root = _path(value)
-    if (
-        not root.is_absolute()
-        or root == root.parent
-        or not safe_absolute(root).is_dir()
-    ):
-        raise ValueError(
-            "an explicit local directory below the "
-            f"filesystem root is required: {value}"
-        )
-    return root
+    try:
+        root = _path(value)
+        if root.is_absolute() and root != root.parent and safe_absolute(root).is_dir():
+            return root
+    except (ValueError, OSError):
+        pass
+    raise _SourceIssue("supply a safe, accessible local directory below the root")
 
 
 def member(root: Path, token: str) -> Path:
-    path = root / _path(token)
+    try:
+        path = root / _path(token)
+    except ValueError:
+        raise _SourceIssue(
+            "source requires a literal local name without traversal"
+        ) from None
     if not path.is_relative_to(root):
-        raise ValueError(f"file is outside its assigned source directory: {token}")
-    return require_input_file(path)
+        raise _SourceIssue("file is outside its assigned source directory")
+    try:
+        return require_input_file(path)
+    except (ValueError, OSError) as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            reason = "missing source file; restore the original or supply a --bind"
+        elif isinstance(exc, OSError) or isinstance(exc.__cause__, OSError):
+            reason = "inaccessible source file; check its permissions and availability"
+        else:
+            reason = "source must be a safe regular file within the selected directory"
+        raise _SourceIssue(reason) from None
 
 
 def _one(root: Path, explicit: str | None, suffixes: set[str], role: str) -> Path:
@@ -114,9 +133,8 @@ def _one(root: Path, explicit: str | None, suffixes: set[str], role: str) -> Pat
         return member(root, explicit)
     found = sorted(p for p in root.iterdir() if p.suffix.lower() in suffixes)
     if len(found) != 1:
-        raise ValueError(
-            f"{role}: expected one candidate, found {len(found)}; supply --{role}-file"
-        )
+        reason = "ambiguous candidates" if found else "missing source file"
+        raise _SourceIssue(f"{reason}; supply the original with --{role}-file")
     return member(root, str(found[0]))
 
 
@@ -129,9 +147,24 @@ def metadata_paths(request: NativeRequest) -> tuple[dict[str, Path], list[str]]:
         ("log", request.log_file, {".log", ".out"}),
     ):
         try:
-            paths[role] = _one(root, explicit, suffixes, role)
-        except (ValueError, OSError) as exc:
-            errors.append(str(exc))
+            candidate = _one(root, explicit, suffixes, role)
+            require_bounded_authority_file(candidate)
+            paths[role] = candidate
+        except _SourceIssue as exc:
+            errors.append(f"{role}: {exc}")
+        except ValueError:
+            errors.append(f"{role}: supply a separate regular text evidence file")
+        except OSError:
+            errors.append(
+                f"{role}: inaccessible source; check permissions and location"
+            )
+    if len(paths) == 2:
+        try:
+            if len(require_input_files(tuple(paths.values()))) != 2:
+                raise ValueError("config and log alias")
+        except (ValueError, OSError):
+            errors.append("config/log: supply separate accessible metadata sources")
+            paths.clear()
     return paths, errors
 
 
@@ -196,12 +229,12 @@ def binding_conflicts(
         path = paths.get(role)
         if name is not None and len(by_name[name]) > 1:
             conflicts[role] = (
-                f"conflicting roles or local bindings for historical {name}"
+                "conflicting roles or local bindings for a historical name"
             )
         elif path is not None and len(by_path[path]) > 1:
-            conflicts[role] = f"different historical names or source roles share {path}"
+            conflicts[role] = "different historical names or source roles share a file"
         elif path in aliases:
-            conflicts[role] = f"aliased local sources include {path}"
+            conflicts[role] = "aliased local sources require distinct files"
     return conflicts
 
 
@@ -229,7 +262,7 @@ def explicit_files(
         key: tuple[str, Path] = binding.role, base / original
         if key not in groups:
             errors.append(
-                f"unused role-specific file binding: {binding.role} {binding.original}"
+                f"{binding.role}: unused role-specific file binding; check --bind"
             )
             continue
         try:
@@ -240,12 +273,12 @@ def explicit_files(
                 binding.original in spellings[key]
                 or destinations.setdefault(key, path) != path
             ):
-                raise ValueError(
-                    f"duplicate or conflicting role-specific bindings for {key[1]}"
+                raise _SourceIssue(
+                    "duplicate or conflicting role-specific bindings; check --bind"
                 )
             spellings[key].add(binding.original)
-        except (ValueError, OSError) as exc:
-            errors.append(str(exc))
+        except _SourceIssue as exc:
+            errors.append(f"{binding.role}: {exc}")
             invalid.update(groups[key])
     overrides = {}
     for key, path in destinations.items():
@@ -291,19 +324,36 @@ def resolve_sources(
     errors: list[str],
     original: Path | None,
 ) -> tuple[dict[str, Path], tuple[Declaration, ...], list[str]]:
+    paths, declarations, errors, _ = _resolve_sources(request, paths, errors, original)
+    return paths, declarations, errors
+
+
+def _resolve_sources(
+    request: NativeRequest,
+    paths: dict[str, Path],
+    errors: list[str],
+    original: Path | None,
+) -> tuple[dict[str, Path], tuple[Declaration, ...], list[str], bool]:
     root, params = directory(request.directory), directory(request.parameter_directory)
     decls: tuple[Declaration, ...] = ()
+    config_usable = False
     try:
         relocation = directory_relocation(request, root, params)
     except AmbiguousHistoricalPath as exc:
         errors.append(str(exc))
         relocation = None
+    except (ValueError, OSError):
+        raise ValueError(
+            "invalid or inaccessible directory relocation; check --directory-bind"
+        ) from None
     if "config" in paths:
         try:
-            decls, config_issues = inspect_declarations(paths["config"])
+            decls, config_issues, config_usable = _inspect_declarations(paths["config"])
             errors.extend(config_issues)
-        except (ValueError, OSError) as exc:
+        except ValueError as exc:
             errors.append(str(exc))
+        except OSError:
+            errors.append("config: inaccessible source; check permissions and location")
     cache: dict[tuple[Path, str], list[Path]] = {}
     try:
         cwd = configuration_cwd(decls)
@@ -341,9 +391,14 @@ def resolve_sources(
                 else None
             )
             if mapped_dir is not None and relocation:
-                mapped_path = relocation.resolve(str(resolved), paths["config"])
+                try:
+                    mapped_path = relocation.resolve(str(resolved), paths["config"])
+                except ValueError:
+                    raise _SourceIssue(
+                        "invalid or unsafe relocation; check --directory-bind"
+                    ) from None
                 if role in overrides and overrides[role] != mapped_path:
-                    raise ValueError(
+                    raise _SourceIssue(
                         "file and directory bindings disagree for this original name"
                     )
                 path = member(local_root, str(mapped_path))
@@ -369,25 +424,32 @@ def resolve_sources(
                         # The same historical file was explicitly identified under
                         # another spelling. No independent local candidate conflicts.
                         path = same_file
-                    elif len(matches) != 1:
-                        raise ValueError(
-                            f"{len(matches)} candidates; supply the "
-                            "original file and an explicit --bind"
+                    elif not matches:
+                        raise _SourceIssue(
+                            "missing source file; restore the original or use --bind"
+                        )
+                    elif len(matches) > 1:
+                        raise _SourceIssue(
+                            f"ambiguous: {len(matches)} candidates; identify the "
+                            "original with --bind"
                         )
                     else:
-                        raise ValueError(
+                        raise _SourceIssue(
                             "only a basename match outside the declared "
                             "layout; confirm a specific --bind"
                         )
             if d.key == "coordinates" and path.suffix.lower() == ".coor":
-                raise ValueError(
-                    "The selected profile does not support this local suffix "
-                    "for the requested role. File contents and origin "
-                    "remain unverified."
+                raise _SourceIssue(
+                    "unsupported local suffix for initialization coordinates. "
+                    "Supply the original initialization PDB or its confirmed binding."
                 )
             paths[role] = path
-        except (ValueError, OSError) as exc:
-            errors.append(f"{role} {token}: {exc}")
+        except _SourceIssue as exc:
+            errors.append(f"{role}: {exc}")
+        except OSError:
+            errors.append(
+                f"{role}: inaccessible source; check permissions and location"
+            )
     for role, reason in binding_conflicts(historical, paths).items():
         errors.append(f"{role}: {reason}")
         paths.pop(role, None)
@@ -402,15 +464,15 @@ def resolve_sources(
             if len(candidates) == 1:
                 try:
                     paths[role] = member(root, str(candidates[0]))
-                except ValueError as exc:
-                    errors.append(str(exc))
+                except _SourceIssue as exc:
+                    errors.append(f"{role}: {exc}")
     try:
         require_input_files(tuple(paths.values()))
         if paths.get("config") is not None and paths.get("config") == paths.get("log"):
             raise ValueError("config and log alias")
-    except (OSError, ValueError) as exc:
-        errors.append(str(exc))
-    return paths, decls, errors
+    except (OSError, ValueError):
+        errors.append("sources: aliased or inaccessible files; supply distinct sources")
+    return paths, decls, errors, config_usable
 
 
 def check_log_sources(
@@ -443,7 +505,9 @@ def check_log_sources(
             f"log:{line}: NO RESTART FILE contradicts enabled restart output"
         )
     for label, key in aligned.items():
-        line, observed = log.metadata.get(label, (0, ""))
+        if label not in log.metadata:
+            raise ValueError(f"log: missing {label}")
+        line, observed = log.metadata[label]
         if not observed or base / historical_path(observed) != base / historical_path(
             values[key]
         ):

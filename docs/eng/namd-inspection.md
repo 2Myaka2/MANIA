@@ -19,6 +19,17 @@ source_dir="$PWD"
 lab=$(mktemp -d)
 cd "$lab"
 python -I -B "$source_dir/examples/prepare_native_fixture.py" "$lab/archive"
+python -I -B - "$lab/archive/sample-a/input.conf" <<'PY'
+from pathlib import Path
+import sys
+
+config = Path(sys.argv[1])
+text = config.read_text(encoding="utf-8")
+config.write_text(
+    text.replace("numsteps 50000000\n", "numsteps 50000000;# fixture\n"),
+    encoding="utf-8",
+)
+PY
 for system in sample-a sample-b; do
   mania prepare-native discover --system "$system" --inputs "$lab/archive/$system" \
     --parameters "$lab/archive/shared" > "$system-discovery.json"
@@ -28,6 +39,8 @@ for system in sample-a sample-b; do
     --link-evidence "The fixture generator records the original roles and destinations." \
     --output "$lab/draft-$system" --results "$lab/results-$system" || code=$?
   test "$code" -eq 3
+  test ! -e "$lab/draft-$system/RUN.yaml"
+  test ! -e "$lab/results-$system"
 done
 mania prepare-native review --draft "$lab/draft-sample-a/readiness.json" \
   --type QO --element O --reviewer "fixture operator" \
@@ -43,7 +56,7 @@ for system in sample-a sample-b; do
 done
 ```
 
-Discovery lists candidates and literal declarations. The first complete scan returns 3 and stores `readiness.txt` and `readiness.json` in the draft directory. Both drafts report 1,000 actual writes and one unresolved atom type. Review one type at a time. Repeat `--review FILE` for several receipts. Resume checks the ordered source identities, citations and scope before reusing a decision and issues a control for each particular PSF. Conflicting definitions, unsupported tokens and missing definitions require source correction. Each invocation publishes into a fresh directory. An interrupted or refused generation leaves earlier generations available.
+Discovery lists candidates and literal declarations with `verification=discovery_only` and `requires_full_preparation=true`. The first complete scan returns 3 and stores `readiness.txt` and `readiness.json` in the draft directory. Both drafts report 1,000 actual writes and one unresolved atom type. The synthetic comment changes the first configuration’s bytes while the verified clock retains the same values. Review one type at a time. Repeat `--review FILE` for several receipts. Resume checks the ordered source identities, citations and scope before reusing a decision and issues a control for each particular PSF. Conflicting definitions, unsupported tokens and missing definitions require source correction. Each invocation publishes into a fresh directory. An interrupted or refused generation leaves earlier generations available.
 
 The v3 readiness draft distinguishes the files seen during preparation from the file identities covered by the reviewer’s source confirmation. The confirmation roster is in `readiness.json` under `source_confirmation.sources`. The chemistry review command reopens the PSF, the ordered parameter files and prior receipts, checks the displayed citations and issues a v2 receipt. Keep the receipt files when resuming a partial draft. Each prepared PSF gets its own v3 element control. Start a fresh `prepare` for older v1 or v2 readiness drafts. An existing v2 chemistry receipt can be reused when its type, ordered sources and citations still match. Candidate v1 chemistry receipts require a fresh human review.
 
@@ -59,22 +72,49 @@ Only declared parameter files contribute `MASS` evidence. The review cites the e
 
 Use one leading slash for an absolute historical path. A root beginning with `//` is ambiguous in a declaration, log record, historical base or relocation override. Equivalent relative spellings such as `direct.prm` and `./direct.prm` can name the same file. Repeated declarations preserve their lines and order. A truncated DCD title alone cannot distinguish full filenames with the same prefix. Reserved log claims about the engine, configuration, input roles, selection or continuation must use the supported syntax. A malformed claim such as `Info:DCD SELECTION protein` blocks the affected proof. Ordinary logs, supported node-zero forms and valid periodic checkpoint output remain usable.
 
-During full preparation, a rejected invocation record is reported by the log
-basename, its one-based line number and a short description of the limitation.
-The rejected text stays in the source log. A parser rejection establishes that
-the selected profile cannot validate the evidence at that location. An explicit
-error marker and missing invocation evidence have separate diagnostics.
+Configuration and invocation diagnostics use `config` or `log` and give the
+one-based line number when available. They name a recognized directive or claim
+where useful. Consult the indicated original locally. The private
+`readiness.json` retains the source mapping and exact chemistry citations. An
+explicit error marker and missing invocation evidence have separate diagnostics.
 
 For the initialization coordinates role, `.coor` is an unsupported local suffix
 regardless of case. The issue identifies the requested role. The suffix check
 establishes only that this candidate cannot supply the role under this profile.
 File contents and origin remain unverified. Missing, ambiguous and inaccessible
-candidates have their own diagnostics. Discovery lists local candidates and
-requires full preparation to validate the log.
+candidates have their own diagnostics. When `coordinates` is missing, recover
+the original initialization PDB or identify a relocated original with
+`--bind coordinates ORIGINAL LOCAL` and the applicable linkage evidence. Use a
+fresh `prepare` for a new binding. If the exact original is restored to the
+existing layout, use `resume` with a fresh output directory. Counts, a current
+digest and matching DCD writes leave the connection between PSF slots and the
+historical initialization unresolved. A contradictory PDB blocks order even
+when the clock and chemistry are verified. An unresolved draft has
+`status: blocked`, `native_order: false`, and null `configured_preflight` and
+`dry_run` fields when those checks were never called. It can retain the verified
+`clock` and reviewed `chemistry` without producing `RUN.yaml`, runnable controls
+or a result directory.
 
 ### Literal and verification limits
 
 The following case-insensitive directives accept one literal value, except for the three-component cell vectors and origin. Each `parameters` occurrence contributes a file in its original position. The two scaling spellings name a single field. Use finite decimal literals of at most 40 characters, integer counts and boolean literals (`on/off`, `yes/no`, `true/false`, `1/0`). Use one statement per line, optionally followed by a plain comment or terminal `;#` comment. Executable Tcl, substitutions, continuations, repeated singletons, multiple configuration files, a scripted `run` and restart initialization are outside this profile.
+
+| Explicit path | Literal comments and initial step | Order evidence |
+| --- | --- | --- |
+| Legacy native controls and legacy parent-order check | Ordinary `#` comments are supported. A terminal `;#` on a required clock field is outside the v1 time contract. The parent-order check refuses terminal `;#` statements. `firsttimestep` must be explicit, including a nonzero start when the historical bounds are satisfied. | The original config, matching log and native DCD header must satisfy the particular legacy proof. |
+| `mania prepare-native` with `native_3_0_3` | Ordinary `#` and terminal `;#` comments are supported. An omitted initial step needs versioned corroboration for the fresh step-zero interval. | Requires the declared initialization PDB, its PSF order check and the original source linkage. |
+| [Verified segments](#verified-segments) | The separately selected segmented contract interprets its own ordered `run` commands and initialization evidence. | Segment lineage and the configured coordinate proof govern admission. |
+
+In `native_3_0_3`, `numsteps 40;# note` and `numsteps 40 ;# note` give the same
+literal value. Both endings produce `config_unsupported` in legacy inspection.
+Even with a v1 time control bound to those exact bytes, inspection reports an
+invalid clock and unverified order. `numsteps 40; # note` leaves a statement
+separator and is rejected under both contracts, as is `numsteps 40; run 20 ;# note`.
+An omitted explicit `firsttimestep` also produces `config_unsupported` under v1.
+Keep the original file and explicitly select `mania prepare-native` when the
+original fresh full-system NAMD 3.0.3 inputs, initialization PDB and associated
+log and chemistry evidence are available. For a duplicate, empty or malformed
+field, consult the original configuration at the reported location.
 
 ```text
 structure coordinates parameters paraTypeCharmm cwd outputname dcdfile
@@ -90,6 +130,12 @@ langevinPistonPeriod langevinPistonDecay langevinPistonTemp
 ```
 
 For an omitted `firsttimestep`, the 3.0.3 default of zero needs agreement from the versioned log, first write, DCD header and full write sequence. The raw DCD timestep must equal the NAMD AKMA value rounded once to binary32. The scientific clock uses decimal step × timestep in fs ÷ 1,000 for ps. In this example file index 0 is step 50,000 at 100 ps. Index 999 is step 50,000,000 at 100,000 ps. Production lasts 100 ns and the saved span is 99.9 ns. [NAMD 3.0.3 timestep parameters](https://www.ks.uiuc.edu/Research/namd/current/ug/node37.html) · [Configuration base and ordered parameters](https://www.ks.uiuc.edu/Research/namd/current/ug/node12.html)
+
+`clock.initial_step_origin` in `readiness.json` distinguishes an explicit step
+from the corroborated default. A null `clock` in a full draft leaves physical
+time unresolved. Use the role and line information to recover the complete
+matching log and original DCD, including its closure and each write. File
+index zero has the time of the first observed write.
 
 Discovery reads directory entries and configuration text. Bounded preflight and dry-run read metadata, check control digests and sizes, and inspect topology selections. They defer full source hashing and coordinate verification. Preparation, explicit revalidation, runtime attachment and native result validation reopen the sources. A later same-length change can pass bounded preflight and fail full verification. The text limits are 1 MiB per configuration, 512 MiB per log, 16 KiB per configuration or log line, and 80 MiB per native JSON evidence record. Exceeding a limit blocks verification. Every admitted DCD frame is checked. No coordinates are transformed by preparation.
 

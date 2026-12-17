@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from mania.preprocessing.namd_authority import AuthorityModel
+from mania.preprocessing.namd_literal import literal_line
 from mania.preprocessing.namd_segments import (
     _CHECKPOINT_FINISH,
     _CHECKPOINT_START,
@@ -56,6 +57,7 @@ _ENUMS = {
     "exclude": {"none", "1-2", "1-3", "1-4", "scaled1-4"},
     "rigidbonds": {"none", "water", "all"},
 }
+_DIRECTIVES = _FILES | _INTEGERS | _BOOLEANS | _VECTORS | _NUMBERS | set(_ENUMS)
 _DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d{1,3})?", re.ASCII)
 
 
@@ -84,7 +86,9 @@ class AmbiguousHistoricalPath(ValueError):
 def historical_path(spelling: str) -> Path:
     # Check before Path can preserve exactly two slashes or collapse three or more.
     if spelling.startswith("//"):
-        raise AmbiguousHistoricalPath(f"ambiguous historical root: {spelling!r}")
+        raise AmbiguousHistoricalPath(
+            "ambiguous historical root; use one leading slash"
+        )
     return _path(spelling)
 
 
@@ -94,12 +98,12 @@ def configuration_cwd(decls: tuple[Declaration, ...]) -> Path:
 
 def decimal_literal(token: str) -> Decimal:
     if len(token) > 40 or not _DECIMAL.fullmatch(token):
-        raise ValueError(f"expected a bounded finite decimal, observed {token[:60]!r}")
+        raise ValueError("expected a bounded finite decimal")
     try:
         value = Decimal(token)
         binary = float(value)
-    except (DecimalException, ValueError, OverflowError) as exc:
-        raise ValueError("invalid numeric representation") from exc
+    except (DecimalException, ValueError, OverflowError):
+        raise ValueError("invalid numeric representation") from None
     if not math.isfinite(binary) or (value and binary == 0):
         raise ValueError("number is outside the supported numeric representation")
     return value
@@ -113,9 +117,12 @@ def _value(key: str, tokens: tuple[str, ...]) -> str | int | bool | tuple[str, .
         historical_path(value)
         return value
     if key in _INTEGERS:
-        return _integer(
-            value, key, positive=key not in {"firsttimestep", "outputenergies"}
-        )
+        try:
+            return _integer(
+                value, key, positive=key not in {"firsttimestep", "outputenergies"}
+            )
+        except ValueError:
+            raise ValueError("invalid literal NAMD step/count") from None
     if key in _BOOLEANS:
         if value.lower() not in {"on", "yes", "true", "1", "off", "no", "false", "0"}:
             raise ValueError("invalid boolean")
@@ -136,41 +143,56 @@ def _value(key: str, tokens: tuple[str, ...]) -> str | int | bool | tuple[str, .
 
 def inspect_declarations(path: Path) -> tuple[tuple[Declaration, ...], list[str]]:
     """Keep readable declarations and localized errors for an incomplete profile."""
+    declarations, issues, _ = _inspect_declarations(path)
+    return declarations, issues
+
+
+def _inspect_declarations(
+    path: Path,
+) -> tuple[tuple[Declaration, ...], list[str], bool]:
+    """Record whether declarations can be evaluated for linkage and clock."""
     result = []
     issues: list[str] = []
     seen = set()
     duplicates = set()
-    for line, raw in _lines(path, _MAX_CONFIG):
-        statement = re.split(r";#|#", raw, maxsplit=1)[0].strip()
-        if not statement:
-            if raw.endswith("\\"):
-                issues.append(f"{path.name}:{line}: continued comment unsupported")
+    usable = True
+    for number, raw in _lines(path, _MAX_CONFIG, display_role="config"):
+        line = literal_line(number, raw)
+        location = f"config:{line.number}"
+        if not line.statement:
+            if line.continued:
+                issues.append(f"{location}: continued comment unsupported")
+                usable = False
             continue
-        spelling, *values = statement.split()
+        spelling, *values = line.statement.split()
         key = spelling.lower()
         if key == "1-4scaling":
             key = "onefourscaling"
+        where = f"{location}: {key}" if key in _DIRECTIVES else location
         try:
             if key != "parameters" and key in seen:
                 duplicates.add(key)
                 raise ValueError("duplicate singleton directive or alias")
             seen.add(key)
-            if any(c in statement for c in "$[];{}\\\"'") or raw.endswith("\\"):
+            if line.nonliteral:
                 raise ValueError("unsupported command, substitution or continuation")
+            if key not in _DIRECTIVES:
+                raise ValueError("unknown directive")
             value = _value(key, tuple(values))
             if key == "firsttimestep" and value != 0:
                 raise ValueError("only a fresh zero-origin interval is supported")
         except AmbiguousHistoricalPath as exc:
             # Keep the raw occurrence in the inventory. It cannot supply an
             # identity, and omitting a parameter row could falsely complete chemistry.
-            issues.append(f"{spelling} ({path.name}:{line}): {exc}")
+            issues.append(f"{where}: {exc}")
             value = values[0]
         except ValueError as exc:
-            issues.append(f"{path.name}:{line}: {spelling}: {exc}")
+            issues.append(f"{where}: {exc}")
+            usable = False
             continue
         result.append(
             Declaration(
-                line=line,
+                line=line.number,
                 spelling=spelling,
                 key=key,
                 tokens=tuple(values),
@@ -195,8 +217,9 @@ def inspect_declarations(path: Path) -> tuple[tuple[Declaration, ...], list[str]
         "dcdfile",
     }
     if missing := sorted(needed - {d.key for d in result}):
-        issues.append(f"{path.name}: missing declarations: {', '.join(missing)}")
-    return tuple(result), issues
+        issues.append(f"config: missing declarations: {', '.join(missing)}")
+        usable = False
+    return tuple(result), issues, usable
 
 
 @dataclass(frozen=True)
@@ -314,9 +337,9 @@ def invocation(path: Path) -> Invocation:
         last_output = step
         return step
 
-    for line, raw in _lines(path, _MAX_LOG):
+    for line, raw in _lines(path, _MAX_LOG, display_role="log"):
         value = _LOG_PREFIX.sub("", raw, count=1)
-        where = f"{path.name}:{line}"
+        where = f"log:{line}"
         if (m := _VERSION.fullmatch(value)) and (
             m[1] or re.match(r"[0-9]|Git-|CVS", m[2], re.I)
         ):
@@ -410,11 +433,10 @@ def invocation(path: Path) -> Invocation:
             )
     if not (versions and ended and parameters):
         raise ValueError(
-            f"{path.name}: missing NAMD 3.0.3, ordered "
-            "parameter echoes or completed invocation"
+            "log: missing NAMD 3.0.3, ordered parameter echoes or completed invocation"
         )
     if len(set(final.values())) != 1:
-        raise ValueError(f"{path.name}: contradictory final steps")
+        raise ValueError("log: contradictory final steps")
     return Invocation(
         fields,
         tuple(parameters),
@@ -503,15 +525,15 @@ def clock(
     if "FIRST TIMESTEP" in log.metadata:
         expected["FIRST TIMESTEP"] = Decimal(0)
     for label, want in expected.items():
-        line, observed = log.metadata.get(label, (0, "missing"))
+        if label not in log.metadata:
+            raise ValueError(f"log: missing {label}")
+        line, observed = log.metadata[label]
         try:
             actual_value = decimal_literal(observed)
         except ValueError as exc:
             raise ValueError(f"log:{line}: {label}: {exc}") from exc
         if actual_value != want:
-            raise ValueError(
-                f"log:{line}: {label} expected {want}, observed {observed}"
-            )
+            raise ValueError(f"log:{line}: {label} contradicts the configured clock")
     if any(n != end for _, n in log.runs) or log.final_step != end:
         raise ValueError("log production or final step contradicts numsteps")
     count, start, stride, last, delta = header
@@ -524,16 +546,15 @@ def clock(
     for line, step in log.checkpoints:
         if not restart_frequency or step > end or step % restart_frequency:
             raise ValueError(
-                f"log:{line}: restart checkpoint at {step} outside configured "
-                "cadence or production"
+                f"log:{line}: restart checkpoint outside configured cadence "
+                "or production"
             )
     for index, (line, name, actual) in enumerate(log.writes):
         step = (index + 1) * frequency
-        if base / historical_path(name) != target or actual != step:
-            raise ValueError(
-                f"log:{line}: write {index} expected {target} "
-                f"at {step}, observed {name} at {actual}"
-            )
+        if base / historical_path(name) != target:
+            raise ValueError(f"log:{line}: coordinate write identifies another target")
+        if actual != step:
+            raise ValueError(f"log:{line}: coordinate write contradicts the cadence")
     if log.close_name is not None and base / historical_path(log.close_name) != target:
         raise ValueError("DCD closure identifies another target")
     if not count or count != len(log.writes) or count != end // frequency:

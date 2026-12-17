@@ -18,12 +18,19 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypedDict, cast
 from pydantic import Field, field_validator, model_validator
 
 from mania.canonical_reference import InputIdentity
-from mania.output_paths import require_input_file, require_input_files, safe_absolute
+from mania.output_paths import (
+    _authority_prefix_kind,
+    require_input_file,
+    require_input_files,
+    safe_absolute,
+)
 from mania.preprocessing.molecular_partner_metadata_io import read_strict_json
 from mania.preprocessing.namd_authority import (
     AuthorityModel,
     DCDIdentity,
     ElementControl,
+    LegacyConfigError,
+    LegacyTerminalCommentError,
     RawFrameTime,
     SourceIdentity,
     TimeControl,
@@ -1493,14 +1500,10 @@ def _safe_file(
             raise _InputFault("alias", "The file aliases a different input role.")
     if text_role:
         # A renamed trajectory can otherwise turn a text/control parser into a
-        # complete binary read. DCD writers use the same signature in either endian.
+        # complete binary read.
         with path.open("rb") as stream:
-            prefix = stream.read(8)
-        if (
-            path.suffix.lower() == ".dcd"
-            or b"\x00" in prefix
-            or prefix[4:8] in (b"CORD", b"VELD")
-        ):
+            kind = _authority_prefix_kind(stream.read(8))
+        if path.suffix.lower() == ".dcd" or kind is not None:
             raise _InputFault(
                 "alias", "A trajectory was supplied for a text evidence role."
             )
@@ -1909,6 +1912,8 @@ def _time_error(exc: Exception, issues: list[InspectionIssue], role: str) -> Non
         "time_evidence_invalid",
         "The supplied native v1 evidence is invalid or unreadable.",
     )
+    action = "Check the original config, complete log, exact DCD and native v1 control."
+    locator = None
     if isinstance(exc, _InputFault):
         code, cause = "time_source_" + exc.kind, message
     elif message.startswith("Stale source identity/hash"):
@@ -1916,20 +1921,18 @@ def _time_error(exc: Exception, issues: list[InspectionIssue], role: str) -> Non
             "time_source_stale",
             "A current config or log differs from its bound source identity.",
         )
-    elif message.startswith(
-        (
-            "Nonliteral",
-            "Ambiguous config",
-            "Missing literal",
-            "Invalid integrator",
-            "Unsupported production",
-        )
-    ):
-        code, role, cause = (
-            "config_unsupported",
-            "config",
-            "The config is outside the single literal native v1 production format.",
-        )
+    elif isinstance(exc, LegacyConfigError):
+        code, role, cause = "config_unsupported", "config", message
+        if exc.line is not None:
+            locator = f"config:{exc.line}"
+        if isinstance(exc, LegacyTerminalCommentError):
+            cause, action = exc.reason, exc.action
+        elif exc.explicit_start:
+            locator = "config.firsttimestep"
+            action = (
+                "Supply independent native v1 evidence with an explicit initial step, "
+                "or evaluate the original inputs with mania prepare-native."
+            )
     elif message.startswith(("Missing/duplicate/irregular", "Unparsed coordinate")):
         code, role, cause = (
             "write_history_incomplete",
@@ -1954,13 +1957,7 @@ def _time_error(exc: Exception, issues: list[InspectionIssue], role: str) -> Non
             "time_derivation_mismatch",
             "The control's reported times differ from the config/log derivation.",
         )
-    _issue(
-        issues,
-        code,
-        role,
-        cause,
-        "Check the original config, complete log, exact DCD and native v1 control.",
-    )
+    _issue(issues, code, role, cause, action, locator=locator)
 
 
 def _config_links(
@@ -2005,6 +2002,30 @@ def _config_links(
     return structure == psf, output == dcd
 
 
+def _native_order_issue(
+    issues: list[InspectionIssue], role: str, config_error: LegacyConfigError | None
+) -> None:
+    locator = f"native_order.{role}"
+    if config_error is not None and config_error.line is not None:
+        locator = f"{locator}:{config_error.line}"
+    cause = (
+        str(config_error)
+        if config_error is not None
+        else "Native order is unproven by the config, write records and header."
+    )
+    action = "Supply native evidence or verify the derivative extraction."
+    if isinstance(config_error, LegacyTerminalCommentError):
+        cause, action = config_error.reason, config_error.action
+    _issue(
+        issues,
+        "native_order_unverified",
+        "coordinate_order",
+        cause,
+        action,
+        locator=locator,
+    )
+
+
 def _native_order(
     psf: Path | None,
     dcd: Path | None,
@@ -2036,13 +2057,10 @@ def _native_order(
             header=observed.raw_header.model_dump(),
         )
     except DerivedEvidenceError as exc:
-        _issue(
+        _native_order_issue(
             issues,
-            "native_order_unverified",
-            "coordinate_order",
-            "Native order is unproven by the config, write records and header.",
-            "Supply native evidence or verify the derivative extraction.",
-            locator=f"native_order.{exc.role}",
+            exc.role,
+            exc.__cause__ if isinstance(exc.__cause__, LegacyConfigError) else None,
         )
         return False
     return True
@@ -2117,6 +2135,15 @@ def _loose_time(
             derive_time(conf, run_log, count)
     except Exception as exc:
         _time_error(exc, issues, "config")
+        if allow_order and all(p is not None for p in (psf, dcd, run_log, count)):
+            from mania.preprocessing.namd_derived import _check_native_statements
+
+            try:
+                _check_native_statements(conf)
+            except LegacyConfigError as order_error:
+                _native_order_issue(issues, "config", order_error)
+            except (OSError, UnicodeError):
+                pass  # The failed read is already covered by the time diagnostic.
     else:
         if run_log is not None and count is not None:
             _issue(
